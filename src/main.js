@@ -13,6 +13,7 @@ import {
   getMoviesByGenre,
   getMoviesByCountry,
   searchMovies,
+  normalizeListItem
 } from './api/ophim.js';
 
 import { renderHeader } from './components/Header.js';
@@ -83,19 +84,36 @@ async function renderHomePage() {
   page.appendChild(skeleton);
 
   try {
-    // Fetch data in parallel
-    const [newMovies, phimLe, phimBo, hoatHinh] = await Promise.all([
-      getNewMovies(1),
-      getMoviesByType('phim-le', 1),
-      getMoviesByType('phim-bo', 1),
-      getMoviesByType('hoat-hinh', 1),
-    ]);
+    // Fetch data from our local SWR Edge Cache API
+    const res = await fetch('/api/home-data');
+    if (!res.ok) throw new Error('API Error: ' + res.status);
+    const data = await res.json();
+
+    const newMovies = { items: (data.newMovies?.items || []) };
+    // We normalize the items so they match what the UI expects
+    const phimLe = { items: (data.phimLe?.items || []).map(normalizeListItem) };
+    const phimBo = { items: (data.phimBo?.items || []).map(normalizeListItem) };
+    const hoatHinh = { items: (data.hoatHinh?.items || []).map(normalizeListItem) };
 
     // Clear skeleton
     page.innerHTML = '';
 
-    // Hero — use first items from new movies
-    const heroCleanup = renderHero(page, newMovies.items.slice(0, 5));
+    // Hero — Top 5 movies based on IMDB score and newest year
+    const uniqueMap = new Map();
+    [...newMovies.items, ...phimLe.items, ...phimBo.items, ...hoatHinh.items].forEach(m => {
+      if (m.poster_url && m.thumb_url) uniqueMap.set(m.slug, m); // Only consider items with images
+    });
+    const allItems = Array.from(uniqueMap.values());
+    
+    const topMovies = allItems.sort((a, b) => {
+      const scoreA = a.tmdb?.vote_average || 0;
+      const scoreB = b.tmdb?.vote_average || 0;
+      if (scoreB !== scoreA) return scoreB - scoreA;
+      return (b.year || 0) - (a.year || 0);
+    });
+
+    const heroMovies = topMovies.slice(0, 5);
+    const heroCleanup = renderHero(page, heroMovies);
 
     // Carousels
     renderCarousel(page, {
@@ -147,7 +165,9 @@ async function renderHomePage() {
 // ─── Movie Detail Page ──────────────────────────────────
 function renderDetailPage({ params }) {
   const page = getPageContainer();
-  renderMovieDetail(page, params.slug);
+  const detailWrap = document.createElement('div');
+  page.appendChild(detailWrap);
+  renderMovieDetail(detailWrap, params.slug);
   renderFooter(page);
 }
 
