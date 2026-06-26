@@ -8,6 +8,7 @@ import './styles/components.css';
 
 import { initRouter, navigate } from './router.js';
 import {
+  getHomeData,
   getNewMovies,
   getMoviesByType,
   getMoviesByGenre,
@@ -25,12 +26,57 @@ import { renderCategoryGrid } from './components/CategoryGrid.js';
 import { renderSearchOverlay } from './components/SearchOverlay.js';
 import { createSkeletonCards, createSkeletonHero } from './components/Skeleton.js';
 
+function showRuntimeError(message) {
+  const errorEl = document.createElement('div');
+  errorEl.style.cssText = [
+    'position:fixed',
+    'left:0',
+    'right:0',
+    'top:64px',
+    'z-index:9999',
+    'padding:16px 20px',
+    'background:#220',
+    'color:#ff5a5a',
+    'font:14px/1.4 monospace',
+    'white-space:pre-wrap',
+  ].join(';');
+  errorEl.textContent = message;
+  document.body.appendChild(errorEl);
+}
+
+function getRuntimeErrorMessage(event) {
+  return `${event.message} - ${event.filename}:${event.lineno}`;
+}
+
+function getPromiseErrorMessage(event) {
+  return `Promise: ${event.reason?.stack || event.reason}`;
+}
+
+window.addEventListener('error', (event) => {
+  const message = getRuntimeErrorMessage(event);
+  if (import.meta.env.DEV) {
+    showRuntimeError(message);
+    return;
+  }
+  console.error(message);
+});
+
+window.addEventListener('unhandledrejection', (event) => {
+  const message = getPromiseErrorMessage(event);
+  if (import.meta.env.DEV) {
+    showRuntimeError(message);
+    return;
+  }
+  console.error(message);
+});
+
 // ─── App Root ──────────────────────────────────────────
 const app = document.getElementById('app');
 
 // ─── Persistent UI (Header, Search, Footer are managed per-page) ───
 let headerCleanup = null;
 let searchCleanup = null;
+
 
 function mountGlobalUI() {
   // Header
@@ -84,61 +130,55 @@ async function renderHomePage() {
   page.appendChild(skeleton);
 
   try {
-    // Fetch data from our local SWR Edge Cache API
-    const res = await fetch('/api/home-data');
-    if (!res.ok) throw new Error('API Error: ' + res.status);
-    const data = await res.json();
+    // Fetch home-data from catalog-api (VPS) — built, ranked, and image-signed there
+    const data = await getHomeData();
 
     const newMovies = { items: (data.newMovies?.items || []) };
     // We normalize the items so they match what the UI expects
     const phimLe = { items: (data.phimLe?.items || []).map(normalizeListItem) };
     const phimBo = { items: (data.phimBo?.items || []).map(normalizeListItem) };
     const hoatHinh = { items: (data.hoatHinh?.items || []).map(normalizeListItem) };
+    const trending = { items: (data.trending?.items || []).map(normalizeListItem) };
+    const heroMovies = { items: (data.heroMovies || []).map(normalizeListItem) };
 
     // Clear skeleton
     page.innerHTML = '';
 
-    // Hero — Top 5 movies based on IMDB score and newest year
-    const uniqueMap = new Map();
-    [...newMovies.items, ...phimLe.items, ...phimBo.items, ...hoatHinh.items].forEach(m => {
-      if (m.poster_url && m.thumb_url) uniqueMap.set(m.slug, m); // Only consider items with images
-    });
-    const allItems = Array.from(uniqueMap.values());
-    
-    const topMovies = allItems.sort((a, b) => {
-      const scoreA = a.tmdb?.vote_average || 0;
-      const scoreB = b.tmdb?.vote_average || 0;
-      if (scoreB !== scoreA) return scoreB - scoreA;
-      return (b.year || 0) - (a.year || 0);
-    });
 
-    const heroMovies = topMovies.slice(0, 5);
-    const heroCleanup = renderHero(page, heroMovies);
+    const heroCleanup = renderHero(page, heroMovies.items);
 
     // Carousels
     renderCarousel(page, {
       title: 'Phim Mới Cập Nhật',
       items: newMovies.items,
-      seeAllLink: '#/danh-sach/phim-moi-cap-nhat',
+      seeAllLink: '/danh-sach/phim-moi-cap-nhat',
       showRank: true,
     });
+
+    if (trending.items.length) {
+      renderCarousel(page, {
+        title: 'Phim Trending',
+        items: trending.items,
+        seeAllLink: '/danh-sach/phim-moi-cap-nhat',
+      });
+    }
 
     renderCarousel(page, {
       title: 'Phim Lẻ',
       items: phimLe.items,
-      seeAllLink: '#/danh-sach/phim-le',
+      seeAllLink: '/danh-sach/phim-le',
     });
 
     renderCarousel(page, {
       title: 'Phim Bộ',
       items: phimBo.items,
-      seeAllLink: '#/danh-sach/phim-bo',
+      seeAllLink: '/danh-sach/phim-bo',
     });
 
     renderCarousel(page, {
       title: 'Hoạt Hình',
       items: hoatHinh.items,
-      seeAllLink: '#/danh-sach/hoat-hinh',
+      seeAllLink: '/danh-sach/hoat-hinh',
     });
 
     // Footer
@@ -172,9 +212,10 @@ function renderDetailPage({ params }) {
 }
 
 // ─── Category / List Page ───────────────────────────────
-function renderListPage({ params }) {
+async function renderListPage({ params, query }) {
   const page = getPageContainer();
   const type = params.type;
+  const currentPage = query.page ? parseInt(query.page, 10) : 1;
 
   const typeNames = {
     'phim-le': 'Phim Lẻ',
@@ -185,16 +226,18 @@ function renderListPage({ params }) {
   };
 
   if (type === 'phim-moi-cap-nhat') {
-    renderCategoryGrid(page, {
+    await renderCategoryGrid(page, {
       type: 'danh-sach',
       fetchFn: (p) => getNewMovies(p),
       title: typeNames[type] || type,
+      currentPage,
     });
   } else {
-    renderCategoryGrid(page, {
+    await renderCategoryGrid(page, {
       type: 'danh-sach',
       fetchFn: (p) => getMoviesByType(type, p),
       title: typeNames[type] || type,
+      currentPage,
     });
   }
 
@@ -202,23 +245,27 @@ function renderListPage({ params }) {
 }
 
 // ─── Genre Page ─────────────────────────────────────────
-function renderGenrePage({ params }) {
+async function renderGenrePage({ params, query }) {
   const page = getPageContainer();
-  renderCategoryGrid(page, {
+  const currentPage = query.page ? parseInt(query.page, 10) : 1;
+  await renderCategoryGrid(page, {
     type: 'the-loai',
     fetchFn: (p) => getMoviesByGenre(params.slug, p),
     title: params.slug.replace(/-/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()),
+    currentPage,
   });
   renderFooter(page);
 }
 
 // ─── Country Page ───────────────────────────────────────
-function renderCountryPage({ params }) {
+async function renderCountryPage({ params, query }) {
   const page = getPageContainer();
-  renderCategoryGrid(page, {
+  const currentPage = query.page ? parseInt(query.page, 10) : 1;
+  await renderCategoryGrid(page, {
     type: 'quoc-gia',
     fetchFn: (p) => getMoviesByCountry(params.slug, p),
     title: params.slug.replace(/-/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()),
+    currentPage,
   });
   renderFooter(page);
 }

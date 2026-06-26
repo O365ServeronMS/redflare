@@ -1,18 +1,14 @@
 /**
- * CategoryGrid — paginated grid of movie cards
+ * CategoryGrid - paginated grid of movie cards.
  * Used for danh-sach, the-loai, and quoc-gia listing pages.
  */
 
 import { renderMovieCard } from './MovieCard.js';
 import { navigate } from '../router.js';
 
-// ---------------------------------------------------------------------------
-// Skeleton grid
-// ---------------------------------------------------------------------------
-
 function createSkeletonGrid(count = 10) {
   const grid = document.createElement('div');
-  grid.className = 'category-grid__cards';
+  grid.className = 'category-grid__grid';
 
   for (let i = 0; i < count; i++) {
     const card = document.createElement('div');
@@ -32,136 +28,130 @@ function createSkeletonGrid(count = 10) {
   return grid;
 }
 
-// ---------------------------------------------------------------------------
-// Component
-// ---------------------------------------------------------------------------
-
-export async function renderCategoryGrid(container, { type, fetchFn, title }) {
+export async function renderCategoryGrid(container, { type, fetchFn, title, currentPage = 1 }) {
   const wrapper = document.createElement('section');
   wrapper.className = 'category-grid';
 
-  // ---- Breadcrumb ----
-  const breadcrumb = document.createElement('nav');
-  breadcrumb.className = 'category-grid__breadcrumb';
-  breadcrumb.setAttribute('aria-label', 'Breadcrumb');
+  const header = document.createElement('div');
+  header.className = 'category-grid__header';
 
-  const homeLink = document.createElement('a');
-  homeLink.className = 'category-grid__breadcrumb-link';
-  homeLink.href = '#/';
-  homeLink.textContent = 'Trang chủ';
-  homeLink.addEventListener('click', (e) => {
-    e.preventDefault();
-    navigate('#/');
-  });
-  breadcrumb.appendChild(homeLink);
-
-  const sep = document.createElement('span');
-  sep.className = 'category-grid__breadcrumb-sep';
-  sep.textContent = '›';
-  breadcrumb.appendChild(sep);
-
-  const current = document.createElement('span');
-  current.className = 'category-grid__breadcrumb-current';
-  current.textContent = title;
-  breadcrumb.appendChild(current);
-
-  wrapper.appendChild(breadcrumb);
-
-  // ---- Title ----
   const heading = document.createElement('h1');
   heading.className = 'category-grid__title';
   heading.textContent = title;
-  wrapper.appendChild(heading);
+  header.appendChild(heading);
 
-  // ---- Cards grid ----
+  wrapper.appendChild(header);
+
   const grid = document.createElement('div');
-  grid.className = 'category-grid__cards';
+  grid.className = 'category-grid__grid';
 
-  // ---- Load More button ----
-  const loadMoreBtn = document.createElement('button');
-  loadMoreBtn.className = 'category-grid__load-more';
-  loadMoreBtn.textContent = 'Tải thêm';
-  loadMoreBtn.style.display = 'none';
+  const paginationContainer = document.createElement('div');
+  paginationContainer.className = 'category-grid__pagination pagination';
+  paginationContainer.style.display = 'none';
 
-  // ---- Error message ----
   const errorEl = document.createElement('div');
   errorEl.className = 'category-grid__error';
   errorEl.style.display = 'none';
 
-  // ---- Skeleton placeholder ----
   const skeleton = createSkeletonGrid(10);
   wrapper.appendChild(skeleton);
 
   wrapper.appendChild(grid);
-  wrapper.appendChild(loadMoreBtn);
+  wrapper.appendChild(paginationContainer);
   wrapper.appendChild(errorEl);
   container.appendChild(wrapper);
 
-  // ---- Pagination state ----
-  let currentPage = 0;
-  let totalPages = 1;
-  let isLoading = false;
+  function renderPagination(current, total) {
+    paginationContainer.innerHTML = '';
+    if (total <= 1) return;
 
-  // ---- Fetch & render a page ----
-  async function loadPage() {
-    if (isLoading) return;
-    isLoading = true;
-    currentPage++;
+    paginationContainer.style.display = 'flex';
 
-    // Show inline skeleton for subsequent pages
-    let inlineSkeleton = null;
-    if (currentPage > 1) {
-      loadMoreBtn.disabled = true;
-      loadMoreBtn.textContent = 'Đang tải...';
+    const createBtn = (text, targetPage, isActive = false) => {
+      const btn = document.createElement('button');
+      btn.className = `pagination__btn ${isActive ? 'pagination__btn--active' : ''}`;
+      btn.textContent = text;
+      if (isActive) btn.disabled = true;
+      btn.addEventListener('click', () => {
+        const path = window.location.pathname;
+        navigate(`${path}?page=${targetPage}`);
+      });
+      return btn;
+    };
+
+    if (current > 1) {
+      paginationContainer.appendChild(createBtn('‹', current - 1));
     }
 
-    try {
-      const { items, pagination } = await fetchFn(currentPage);
+    const maxPagesToShow = 5;
+    let startPage = Math.max(1, current - 2);
+    let endPage = Math.min(total, current + 2);
 
-      // Remove initial skeleton on first successful load
-      if (skeleton.parentNode) skeleton.remove();
+    if (current <= 2) {
+      endPage = Math.min(total, maxPagesToShow);
+    }
+    if (current >= total - 1) {
+      startPage = Math.max(1, total - maxPagesToShow + 1);
+    }
 
-      // Determine total pages from pagination
-      totalPages = pagination.totalPages || pagination.totalPage || 1;
-
-      if (!items || items.length === 0) {
-        if (currentPage === 1) {
-          errorEl.textContent = 'Không có phim nào trong danh mục này.';
-          errorEl.style.display = '';
-        }
-      } else {
-        items.forEach((movie) => {
-          renderMovieCard(grid, movie);
-        });
+    if (startPage > 1) {
+      paginationContainer.appendChild(createBtn('1', 1));
+      if (startPage > 2) {
+        const dots = document.createElement('span');
+        dots.className = 'pagination__dots';
+        dots.textContent = '...';
+        paginationContainer.appendChild(dots);
       }
+    }
 
-      // Show / hide Load More
-      if (currentPage < totalPages) {
-        loadMoreBtn.style.display = '';
-        loadMoreBtn.disabled = false;
-        loadMoreBtn.textContent = 'Tải thêm';
-      } else {
-        loadMoreBtn.style.display = 'none';
+    for (let i = startPage; i <= endPage; i++) {
+      paginationContainer.appendChild(createBtn(i.toString(), i, i === current));
+    }
+
+    if (endPage < total) {
+      if (endPage < total - 1) {
+        const dots = document.createElement('span');
+        dots.className = 'pagination__dots';
+        dots.textContent = '...';
+        paginationContainer.appendChild(dots);
       }
-    } catch (err) {
-      // Remove skeleton on error too
-      if (skeleton.parentNode) skeleton.remove();
+      paginationContainer.appendChild(createBtn(total.toString(), total));
+    }
 
-      errorEl.textContent = 'Đã xảy ra lỗi khi tải dữ liệu. Vui lòng thử lại.';
-      errorEl.style.display = '';
-
-      loadMoreBtn.disabled = false;
-      loadMoreBtn.textContent = 'Tải thêm';
-      // Roll back page so user can retry
-      currentPage--;
-    } finally {
-      isLoading = false;
+    if (current < total) {
+      paginationContainer.appendChild(createBtn('›', current + 1));
     }
   }
 
-  // ---- Load More handler ----
-  loadMoreBtn.addEventListener('click', loadPage);
+  try {
+    const { items, pagination } = await fetchFn(currentPage);
 
-  // ---- Initial load ----
-  await loadPage();
+    if (skeleton.parentNode) skeleton.remove();
+
+    let totalPages = 1;
+    if (pagination.totalItems && pagination.totalItemsPerPage) {
+      totalPages = Math.ceil(pagination.totalItems / pagination.totalItemsPerPage);
+    } else {
+      totalPages = pagination.totalPages || pagination.totalPage || 1;
+    }
+
+    if (!items || items.length === 0) {
+      errorEl.textContent = 'Không có phim nào trong trang này.';
+      errorEl.style.display = '';
+    } else {
+      items.forEach((movie, index) => {
+        renderMovieCard(grid, movie);
+        const card = grid.lastElementChild;
+        if (card) {
+          card.classList.add('fade-up');
+          card.style.animationDelay = `${Math.min(index * 0.03, 0.3)}s`;
+        }
+      });
+      renderPagination(currentPage, totalPages);
+    }
+  } catch (err) {
+    if (skeleton.parentNode) skeleton.remove();
+    errorEl.textContent = 'Đã xảy ra lỗi khi tải dữ liệu. Vui lòng thử lại.';
+    errorEl.style.display = '';
+  }
 }

@@ -4,11 +4,11 @@
 import { navigate, getCurrentRoute } from '../router.js';
 
 const NAV_LINKS = [
-  { label: 'Trang Chủ', hash: '#/' },
-  { label: 'Phim Lẻ', hash: '#/danh-sach/phim-le' },
-  { label: 'Phim Bộ', hash: '#/danh-sach/phim-bo' },
-  { label: 'Hoạt Hình', hash: '#/danh-sach/hoat-hinh' },
-  { label: 'TV Shows', hash: '#/danh-sach/tv-shows' },
+  { label: 'Trang Chủ', path: '/' },
+  { label: 'Phim Lẻ', path: '/danh-sach/phim-le' },
+  { label: 'Phim Bộ', path: '/danh-sach/phim-bo' },
+  { label: 'Hoạt Hình', path: '/danh-sach/hoat-hinh' },
+  { label: 'TV Shows', path: '/danh-sach/tv-shows' },
 ];
 
 /**
@@ -20,14 +20,38 @@ export function renderHeader(container) {
   const header = document.createElement('header');
   header.className = 'header';
 
+  // ── Back Button ──
+  const backBtn = document.createElement('button');
+  backBtn.className = 'header__back-btn';
+  backBtn.innerHTML = `
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+      <polyline points="15 18 9 12 15 6"></polyline>
+    </svg>
+    <span class="header__back-text">Quay lại</span>
+  `;
+  backBtn.setAttribute('aria-label', 'Quay lại');
+  backBtn.addEventListener('click', () => {
+    if (window.history.length > 2) {
+      window.history.back();
+    } else {
+      navigate('/');
+    }
+  });
+  header.appendChild(backBtn);
+
   // ── Logo ──
   const logo = document.createElement('a');
   logo.className = 'header__logo';
-  logo.href = '#/';
-  logo.innerHTML = '<img src="/logo-dark.png" alt="Film Bluesia" style="height: 36px; display: block;" />';
+  logo.href = '/';
+  logo.innerHTML = `
+    <picture>
+      <source srcset="/logo-dark.webp" type="image/webp">
+      <img src="/logo-dark.png" alt="Film Bluesia" style="height: 36px; display: block;" />
+    </picture>
+  `;
   logo.addEventListener('click', (e) => {
     e.preventDefault();
-    navigate('#/');
+    navigate('/');
   });
   header.appendChild(logo);
 
@@ -35,26 +59,39 @@ export function renderHeader(container) {
   const nav = document.createElement('nav');
   nav.className = 'header__nav';
 
-  const currentHash = window.location.hash || '#/';
+  const desktopLinks = [];
+  const mobileLinks = [];
 
-  NAV_LINKS.forEach(({ label, hash }) => {
-    const link = document.createElement('a');
-    link.className = 'header__nav-link';
-    link.href = hash;
-    link.textContent = label;
+  const createNavLinks = (containerEl, isMobile) => {
+    NAV_LINKS.forEach(({ label, path }) => {
+      const link = document.createElement('a');
+      link.className = isMobile ? 'header__mobile-link' : 'header__nav-link';
+      link.href = path;
+      link.textContent = label;
+      link.dataset.path = path;
 
-    if (currentHash === hash) {
-      link.classList.add('header__nav-link--active');
-    }
+      link.addEventListener('click', (e) => {
+        e.preventDefault();
+        if (isMobile) {
+          mobileMenu.classList.remove('header__mobile-menu--open');
+          if (typeof hamburger !== 'undefined') {
+            hamburger.classList.remove('header__mobile-toggle--active');
+          }
+        }
+        navigate(path);
+      });
 
-    link.addEventListener('click', (e) => {
-      e.preventDefault();
-      navigate(hash);
+      if (isMobile) {
+        mobileLinks.push(link);
+      } else {
+        desktopLinks.push(link);
+      }
+
+      containerEl.appendChild(link);
     });
+  };
 
-    nav.appendChild(link);
-  });
-
+  createNavLinks(nav, false);
   header.appendChild(nav);
 
   // ── Right-side actions ──
@@ -65,17 +102,21 @@ export function renderHeader(container) {
   const searchBtn = document.createElement('button');
   searchBtn.className = 'header__search-btn';
   searchBtn.setAttribute('aria-label', 'Tìm kiếm');
-  searchBtn.textContent = '🔍';
+  searchBtn.innerHTML = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>`;
   searchBtn.addEventListener('click', () => {
-    window.dispatchEvent(new CustomEvent('open-search'));
+    document.dispatchEvent(new CustomEvent('open-search'));
   });
   actions.appendChild(searchBtn);
 
   // Hamburger (mobile)
   const hamburger = document.createElement('button');
-  hamburger.className = 'header__hamburger';
+  hamburger.className = 'header__mobile-toggle';
   hamburger.setAttribute('aria-label', 'Menu');
-  hamburger.textContent = '☰';
+  hamburger.innerHTML = `
+    <span class="hamburger-line"></span>
+    <span class="hamburger-line"></span>
+    <span class="hamburger-line"></span>
+  `;
   actions.appendChild(hamburger);
 
   header.appendChild(actions);
@@ -83,32 +124,47 @@ export function renderHeader(container) {
   // ── Mobile menu ──
   const mobileMenu = document.createElement('div');
   mobileMenu.className = 'header__mobile-menu';
-
-  NAV_LINKS.forEach(({ label, hash }) => {
-    const link = document.createElement('a');
-    link.className = 'header__mobile-link';
-    link.href = hash;
-    link.textContent = label;
-
-    if (currentHash === hash) {
-      link.classList.add('header__mobile-link--active');
-    }
-
-    link.addEventListener('click', (e) => {
-      e.preventDefault();
-      mobileMenu.classList.remove('header__mobile-menu--open');
-      navigate(hash);
-    });
-
-    mobileMenu.appendChild(link);
-  });
-
+  createNavLinks(mobileMenu, true);
   header.appendChild(mobileMenu);
 
-  // Hamburger toggle
   hamburger.addEventListener('click', () => {
     mobileMenu.classList.toggle('header__mobile-menu--open');
+    hamburger.classList.toggle('header__mobile-toggle--active');
   });
+
+  // ── Active State Management ──
+  const updateActiveLinks = () => {
+    const { path } = getCurrentRoute();
+    
+    // Manage back button visibility
+    if (path === '/' || path === '') {
+      backBtn.classList.remove('header__back-btn--visible');
+    } else {
+      backBtn.classList.add('header__back-btn--visible');
+    }
+
+    desktopLinks.forEach(link => {
+      if (link.dataset.path === path) {
+        link.classList.add('header__nav-link--active');
+      } else {
+        link.classList.remove('header__nav-link--active');
+      }
+    });
+
+    mobileLinks.forEach(link => {
+      if (link.dataset.path === path) {
+        link.classList.add('header__mobile-link--active');
+      } else {
+        link.classList.remove('header__mobile-link--active');
+      }
+    });
+  };
+
+  // Initial update
+  updateActiveLinks();
+
+  // Listen to custom route event to update highlighting
+  window.addEventListener('route-changed', updateActiveLinks);
 
   // ── Scroll behaviour ──
   function onScroll() {
@@ -124,29 +180,11 @@ export function renderHeader(container) {
   // Apply initial state
   onScroll();
 
-  // ── Update active link on hash change ──
-  function onHashChange() {
-    const hash = window.location.hash || '#/';
-
-    nav.querySelectorAll('.header__nav-link').forEach((a) => {
-      a.classList.toggle('header__nav-link--active', a.getAttribute('href') === hash);
-    });
-
-    mobileMenu.querySelectorAll('.header__mobile-link').forEach((a) => {
-      a.classList.toggle('header__mobile-link--active', a.getAttribute('href') === hash);
-    });
-
-    // Close mobile menu on navigation
-    mobileMenu.classList.remove('header__mobile-menu--open');
-  }
-
-  window.addEventListener('hashchange', onHashChange);
-
   container.appendChild(header);
 
   // Cleanup
   return function cleanup() {
     window.removeEventListener('scroll', onScroll);
-    window.removeEventListener('hashchange', onHashChange);
+    window.removeEventListener('route-changed', updateActiveLinks);
   };
 }

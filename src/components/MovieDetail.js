@@ -7,6 +7,32 @@ import { getMovieDetail, posterUrl, thumbUrl } from '../api/ophim.js';
 import { navigate } from '../router.js';
 import { renderPlayer } from './Player.js';
 
+function getEpisodeRank(ep) {
+  const name = String(ep?.name || '').trim().toLowerCase();
+  const slug = String(ep?.slug || '').trim().toLowerCase();
+  const filename = String(ep?.filename || '').trim().toLowerCase();
+  const haystack = `${name} ${slug} ${filename}`;
+
+  if (/\bfull\b|full|tap-full|tập full/.test(haystack)) return 0;
+  if (/(^|\D)1($|\D)|tap-1|tập 1|episode 1|ep 1/.test(haystack)) return 1;
+  return 2;
+}
+
+function isSingleMovie(movie) {
+  const type = String(movie?.type || '').toLowerCase();
+  return type === 'single' || type === 'phim-le';
+}
+
+function findPreferredEpisodeButton(movie, episodeButtons) {
+  if (episodeButtons.length === 0) return null;
+
+  const targetRank = isSingleMovie(movie) ? 0 : 1;
+  return (
+    episodeButtons.find(({ ep }) => getEpisodeRank(ep) === targetRank)?.button ||
+    episodeButtons[0].button
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Skeleton placeholder while loading
 // ---------------------------------------------------------------------------
@@ -46,7 +72,7 @@ function createDetailSkeleton() {
 
 function createPill(text, href) {
   const pill = document.createElement('a');
-  pill.className = 'detail__pill';
+  pill.className = 'detail__tag';
   pill.textContent = text;
   if (href) {
     pill.href = href;
@@ -100,23 +126,26 @@ export async function renderMovieDetail(container, slug) {
   overlay.className = 'hero__overlay hero__overlay--active';
   banner.appendChild(overlay);
 
+  // Shell mirrors .detail__body centering so thumb/content align with body below
+  const heroInner = document.createElement('div');
+  heroInner.className = 'hero__inner';
+  banner.appendChild(heroInner);
+
+  // Portrait thumb (appended before content to sit under it in z-stack)
+  if (movie.thumb_url) {
+    const thumb = document.createElement('img');
+    thumb.className = 'detail__thumb';
+    thumb.src = thumbUrl(movie.thumb_url);
+    thumb.alt = movie.name || '';
+    thumb.loading = 'lazy';
+    heroInner.appendChild(thumb);
+    banner.classList.add('hero--has-thumb');
+    detail.classList.add('detail--has-thumb');
+  }
+
   // Content
   const content = document.createElement('div');
   content.className = 'hero__content hero__content--active';
-
-  // Back Button
-  const backBtn = document.createElement('button');
-  backBtn.className = 'detail__back-btn';
-  backBtn.innerHTML = '&#10094;'; // <
-  backBtn.setAttribute('aria-label', 'Quay lại');
-  backBtn.addEventListener('click', () => {
-    if (window.history.length > 2) {
-      window.history.back();
-    } else {
-      navigate('/');
-    }
-  });
-  content.appendChild(backBtn);
 
   // Title
   const title = document.createElement('h1');
@@ -158,13 +187,6 @@ export async function renderMovieDetail(container, slug) {
 
   content.appendChild(meta);
 
-  // Description
-  const desc = document.createElement('p');
-  desc.className = 'hero__description';
-  const descText = [movie.name, movie.origin_name].filter(Boolean).join(' — ');
-  desc.textContent = descText;
-  content.appendChild(desc);
-
   // Action buttons
   const btnGroup = document.createElement('div');
   btnGroup.className = 'hero__buttons';
@@ -177,8 +199,15 @@ export async function renderMovieDetail(container, slug) {
   const playBtn = document.createElement('button');
   playBtn.className = 'hero__btn hero__btn--primary';
   playBtn.innerHTML = `<svg viewBox="0 0 24 24" width="24" height="24" fill="currentColor"><path d="M6 4l15 8-15 8z"></path></svg><span>Xem Phim</span>`;
+  let preferredEpisodeButton = null;
+
   playBtn.addEventListener('click', () => {
-    episodeSection.scrollIntoView({ behavior: 'smooth' });
+    if (preferredEpisodeButton) {
+      preferredEpisodeButton.click();
+      return;
+    }
+
+    episodeSection.scrollIntoView({ behavior: 'smooth', block: 'start' });
   });
   btnGroup.appendChild(playBtn);
 
@@ -193,7 +222,7 @@ export async function renderMovieDetail(container, slug) {
   }
 
   content.appendChild(btnGroup);
-  banner.appendChild(content);
+  heroInner.appendChild(content);
   detail.appendChild(banner);
 
   // ==== Body (Below the fold) ====
@@ -226,18 +255,34 @@ export async function renderMovieDetail(container, slug) {
     const descWrap = document.createElement('div');
     descWrap.className = 'detail__description-wrap';
 
-    const descLabel = document.createElement('h3');
-    descLabel.className = 'detail__section-label';
-    descLabel.textContent = 'Nội dung phim';
-    descWrap.appendChild(descLabel);
-
     const descBody = document.createElement('div');
     descBody.className = 'detail__description-body';
     descBody.innerHTML = movie.content;
     descWrap.appendChild(descBody);
 
+    const readMoreBtn = document.createElement('button');
+    readMoreBtn.className = 'detail__read-more';
+    readMoreBtn.textContent = 'Xem thêm ▾';
+    
+    // Check if content is long enough to need expansion
+    // We defer this until after it's in the DOM to check height
+    requestAnimationFrame(() => {
+      if (descBody.scrollHeight > descBody.clientHeight) {
+        descWrap.appendChild(readMoreBtn);
+      }
+    });
+
+    readMoreBtn.addEventListener('click', () => {
+      const isExpanded = descBody.classList.toggle('detail__description-body--expanded');
+      readMoreBtn.textContent = isExpanded ? 'Rút gọn ▴' : 'Xem thêm ▾';
+    });
+
     info.appendChild(descWrap);
   }
+
+  // ---- Metadata Group (Cast, Director) ----
+  const metadataGroup = document.createElement('div');
+  metadataGroup.className = 'detail__metadata-group';
 
   // ---- Cast ----
   if (Array.isArray(movie.actor) && movie.actor.length > 0) {
@@ -254,7 +299,7 @@ export async function renderMovieDetail(container, slug) {
     castValue.textContent = movie.actor.join(', ');
     castRow.appendChild(castValue);
 
-    info.appendChild(castRow);
+    metadataGroup.appendChild(castRow);
   }
 
   // ---- Director ----
@@ -272,11 +317,13 @@ export async function renderMovieDetail(container, slug) {
     dirValue.textContent = movie.director.join(', ');
     dirRow.appendChild(dirValue);
 
-    info.appendChild(dirRow);
+    metadataGroup.appendChild(dirRow);
   }
 
-  body.appendChild(info);
-  detail.appendChild(body);
+  if (metadataGroup.hasChildNodes()) {
+    info.appendChild(metadataGroup);
+  }
+  // Info is appended later after episodes
 
   // ==== Episode Section ====
   const hasEpisodes =
@@ -286,34 +333,67 @@ export async function renderMovieDetail(container, slug) {
     );
 
   if (hasEpisodes) {
-    const epHeading = document.createElement('h2');
-    epHeading.className = 'detail__section-label'; // Using the same styling as 'Nội dung phim'
-    epHeading.textContent = 'Danh sách tập';
-    episodeSection.appendChild(epHeading);
-
     // Player mount point (filled when user clicks an episode)
     const playerMount = document.createElement('div');
     playerMount.className = 'detail__player-mount';
     episodeSection.appendChild(playerMount);
 
-    // Server tabs
-    const tabBar = document.createElement('div');
-    tabBar.className = 'episodes__servers';
+    // Episode Header (Title + Server Select inline)
+    const epHeader = document.createElement('div');
+    epHeader.className = 'episodes__header';
+
+    const epHeading = document.createElement('h2');
+    epHeading.className = 'detail__section-label';
+    epHeading.textContent = 'Danh sách tập';
+    epHeader.appendChild(epHeading);
+
+    // Server select dropdown
+    const serverSelect = document.createElement('select');
+    serverSelect.className = 'episodes__server-select';
 
     // Episode grids per server
     const gridsContainer = document.createElement('div');
     gridsContainer.className = 'episodes';
 
+    const episodeButtons = [];
+
+    const selectEpisode = (epBtn, ep, server, sIdx) => {
+      episodeSection
+        .querySelectorAll('.episodes__ep-btn--active')
+        .forEach((b) => {
+          b.classList.remove('episodes__ep-btn--active');
+          b.setAttribute('aria-pressed', 'false');
+        });
+      epBtn.classList.add('episodes__ep-btn--active');
+      epBtn.setAttribute('aria-pressed', 'true');
+
+      if (serverSelect.value !== String(sIdx)) {
+        serverSelect.value = String(sIdx);
+        gridsContainer.querySelectorAll('.episodes__grid').forEach((g) => {
+          g.style.display = g.dataset.serverIndex === String(sIdx) ? '' : 'none';
+        });
+      }
+
+      playerMount.innerHTML = '';
+      renderPlayer(playerMount, {
+        embedUrl: ep.link_embed || '',
+        m3u8Url: ep.link_m3u8 || '',
+        serverName: server.server_name || `Server ${sIdx + 1}`,
+        episodeName: ep.name || 'Full',
+        backdropUrl: posterUrl(movie.poster_url)
+      });
+
+      playerMount.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    };
+
     movie.episodes.forEach((server, sIdx) => {
       if (!Array.isArray(server.server_data) || server.server_data.length === 0) return;
 
-      // Tab button
-      const tab = document.createElement('button');
-      tab.className = 'episodes__server-btn';
-      tab.textContent = server.server_name || `Server ${sIdx + 1}`;
-      tab.dataset.serverIndex = sIdx;
-      if (sIdx === 0) tab.classList.add('episodes__server-btn--active');
-      tabBar.appendChild(tab);
+      // Add option to dropdown
+      const option = document.createElement('option');
+      option.value = sIdx;
+      option.textContent = server.server_name || `Server ${sIdx + 1}`;
+      serverSelect.appendChild(option);
 
       // Episode grid for this server
       const grid = document.createElement('div');
@@ -325,44 +405,26 @@ export async function renderMovieDetail(container, slug) {
         const epBtn = document.createElement('button');
         epBtn.className = 'episodes__ep-btn';
         epBtn.textContent = ep.name || 'Full';
+        epBtn.setAttribute('aria-pressed', 'false');
         epBtn.addEventListener('click', () => {
-          // Highlight active episode
-          grid
-            .querySelectorAll('.episodes__ep-btn--active')
-            .forEach((b) => b.classList.remove('episodes__ep-btn--active'));
-          epBtn.classList.add('episodes__ep-btn--active');
-
-          // Mount player
-          playerMount.innerHTML = '';
-          renderPlayer(playerMount, {
-            embedUrl: ep.link_embed || '',
-            m3u8Url: ep.link_m3u8 || '',
-            serverName: server.server_name || `Server ${sIdx + 1}`,
-            episodeName: ep.name || 'Full',
-          });
-
-          playerMount.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          selectEpisode(epBtn, ep, server, sIdx);
         });
 
+        episodeButtons.push({ button: epBtn, ep });
         grid.appendChild(epBtn);
       });
 
       gridsContainer.appendChild(grid);
     });
 
-    // Tab switching
-    tabBar.addEventListener('click', (e) => {
-      const tab = e.target.closest('.episodes__server-btn');
-      if (!tab) return;
-      const idx = tab.dataset.serverIndex;
+    if (serverSelect.options.length > 0) {
+      epHeader.appendChild(serverSelect);
+    }
+    episodeSection.appendChild(epHeader);
 
-      // Update active tab
-      tabBar
-        .querySelectorAll('.episodes__server-btn')
-        .forEach((t) => t.classList.remove('episodes__server-btn--active'));
-      tab.classList.add('episodes__server-btn--active');
-
-      // Show matching grid, hide others
+    // Dropdown switching
+    serverSelect.addEventListener('change', (e) => {
+      const idx = e.target.value;
       gridsContainer.querySelectorAll('.episodes__grid').forEach((g) => {
         g.style.display = g.dataset.serverIndex === idx ? '' : 'none';
       });
@@ -370,18 +432,19 @@ export async function renderMovieDetail(container, slug) {
 
     // Put episodes inside body so they share the same container boundaries
     const episodesWrap = document.createElement('div');
-    episodesWrap.style.marginTop = '40px';
-    episodesWrap.appendChild(tabBar);
+    episodesWrap.className = 'episodes__list';
     episodesWrap.appendChild(gridsContainer);
     
-    // Add episodes to episodeSection (which is already inside info or appended later?)
-    // Wait, earlier I did: episodeSection = document.createElement('section');
-    // But it wasn't appended to anything! I need to append episodeSection to detail or body!
+    // Put episodeSection first, then info (if episodes exist)
     episodeSection.appendChild(episodesWrap);
-    
-    // Actually, let's append episodeSection to body, below info
     body.appendChild(episodeSection);
+
+    preferredEpisodeButton = findPreferredEpisodeButton(movie, episodeButtons);
   }
+
+  // Append info below episodes
+  body.appendChild(info);
+  detail.appendChild(body);
 
   container.appendChild(detail);
 }

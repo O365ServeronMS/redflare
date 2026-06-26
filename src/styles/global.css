@@ -1,5 +1,5 @@
 /* ==========================================================================
-   Global Styles — film-bluesia-red
+   Global Styles — redflare
    Reset · Base · Typography · Animations · Utilities
    ========================================================================== */
 
@@ -27,6 +27,11 @@ p,
 ul {
   margin: 0;
   padding: 0;
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
 }
 
 ul {

@@ -1,11 +1,15 @@
 /**
  * OPhim API Client
  * Base: https://ophim1.com
- * Image CDN: https://img.ophim.live/uploads/movies/
+ * Images: signed URLs via https://img.bluesia.net (signed by Worker)
  */
 
 const API_BASE = 'https://ophim1.com';
-const IMG_CDN = 'https://img.ophim.live/uploads/movies/';
+const IMAGE_CACHE_BASE = 'https://img.bluesia.net';
+// Catalog data (list/genre/country/detail) is fetched from the VPS catalog-api,
+// which signs image URLs and caches in Valkey — keeping the phim Worker out of
+// the per-request path. Home-data still comes from the Worker (see main.js).
+const CATALOG_BASE = IMAGE_CACHE_BASE;
 
 // Simple in-memory cache with TTL (5 minutes)
 const cache = new Map();
@@ -39,11 +43,11 @@ async function fetchJson(url) {
  * @returns {Promise<{items: Array, pagination: Object}>}
  */
 export async function getNewMovies(page = 1) {
-  const data = await fetchJson(`${API_BASE}/danh-sach/phim-moi-cap-nhat?page=${page}`);
+  const data = await fetchJson(`${CATALOG_BASE}/api/list?type=phim-moi-cap-nhat&page=${page}`);
   return {
     items: data.items || [],
     pagination: data.pagination || {},
-    pathImage: data.pathImage || IMG_CDN,
+    pathImage: IMAGE_CACHE_BASE,
   };
 }
 
@@ -54,7 +58,7 @@ export async function getNewMovies(page = 1) {
  * @returns {Promise<{items: Array, pagination: Object, titlePage: string}>}
  */
 export async function getMoviesByType(type, page = 1) {
-  const data = await fetchJson(`${API_BASE}/v1/api/danh-sach/${type}?page=${page}`);
+  const data = await fetchJson(`${CATALOG_BASE}/api/list?type=${type}&page=${page}`);
   const d = data.data || data;
   return {
     items: (d.items || []).map(normalizeListItem),
@@ -66,17 +70,26 @@ export async function getMoviesByType(type, page = 1) {
 }
 
 /**
+ * Get home-page data (hero ranking + carousels), built and signed by catalog-api.
+ * @returns {Promise<Object>}
+ */
+export async function getHomeData() {
+  return fetchJson(`${CATALOG_BASE}/api/home-data`);
+}
+
+/**
  * Get full movie detail by slug
  * @param {string} slug
  * @returns {Promise<Object>}
  */
 export async function getMovieDetail(slug) {
-  const data = await fetchJson(`${API_BASE}/phim/${slug}`);
+  // Route through catalog-api (VPS) so images are signed before reaching the client
+  const data = await fetchJson(`${CATALOG_BASE}/api/movie/${slug}`);
   const item = data.data?.item || data.item || data.movie || {};
   return {
     ...item,
     episodes: item.episodes || data.episodes || data.data?.episodes || [],
-    cdnImage: data.data?.APP_DOMAIN_CDN_IMAGE || data.APP_DOMAIN_CDN_IMAGE || 'https://img.ophim.live',
+    cdnImage: IMAGE_CACHE_BASE,
   };
 }
 
@@ -119,7 +132,7 @@ export async function getCountries() {
  * Get movies by genre slug
  */
 export async function getMoviesByGenre(genreSlug, page = 1) {
-  const data = await fetchJson(`${API_BASE}/v1/api/the-loai/${genreSlug}?page=${page}`);
+  const data = await fetchJson(`${CATALOG_BASE}/api/genre?slug=${genreSlug}&page=${page}`);
   const d = data.data || data;
   return {
     items: (d.items || []).map(normalizeListItem),
@@ -133,7 +146,7 @@ export async function getMoviesByGenre(genreSlug, page = 1) {
  * Get movies by country slug
  */
 export async function getMoviesByCountry(countrySlug, page = 1) {
-  const data = await fetchJson(`${API_BASE}/v1/api/quoc-gia/${countrySlug}?page=${page}`);
+  const data = await fetchJson(`${CATALOG_BASE}/api/country?slug=${countrySlug}&page=${page}`);
   const d = data.data || data;
   return {
     items: (d.items || []).map(normalizeListItem),
@@ -144,17 +157,15 @@ export async function getMoviesByCountry(countrySlug, page = 1) {
 }
 
 // --- Image URL helpers ---
+// Worker signs all image URLs before they reach the client.
+// These functions are now pass-throughs — URLs are always full https:// signed URLs.
 
 export function posterUrl(path) {
-  if (!path) return '';
-  if (path.startsWith('http')) return path;
-  return IMG_CDN + path;
+  return path || '';
 }
 
 export function thumbUrl(path) {
-  if (!path) return '';
-  if (path.startsWith('http')) return path;
-  return IMG_CDN + path;
+  return path || '';
 }
 
 // --- Normalize list item ---
@@ -178,8 +189,9 @@ export function normalizeListItem(item) {
     category: item.category || [],
     country: item.country || [],
     tmdb: item.tmdb || {},
+    imdb: item.imdb || {},
     modified: item.modified || {},
   };
 }
 
-export { API_BASE, IMG_CDN };
+export { API_BASE, IMAGE_CACHE_BASE };
