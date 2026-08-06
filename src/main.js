@@ -17,14 +17,15 @@ import {
   normalizeListItem
 } from './api/ophim.js';
 
-import { renderHeader } from './components/Header.js';
-import { renderHero } from './components/Hero.js';
-import { renderCarousel } from './components/Carousel.js';
-import { renderFooter } from './components/Footer.js';
+import { renderHeader } from './modules/Header/Header.js';
+import { renderHeroSlider, getBackdropUrl } from './modules/HeroSlider/HeroSlider.js';
+import { renderCarousel } from './modules/Carousel/Carousel.js';
+import { renderFooter } from './modules/Footer/Footer.js';
 import { renderMovieDetail } from './components/MovieDetail.js';
-import { renderCategoryGrid } from './components/CategoryGrid.js';
-import { renderSearchOverlay } from './components/SearchOverlay.js';
-import { createSkeletonCards, createSkeletonHero } from './components/Skeleton.js';
+import { renderGrid } from './modules/Grid/Grid.js';
+import { renderSearchOverlay } from './modules/SearchOverlay/SearchOverlay.js';
+import { createSkeletonCards, createSkeletonHero } from './modules/Skeleton/Skeleton.js';
+import { mountWhenVisible } from './lib/lazyMount.js';
 
 function showRuntimeError(message) {
   const errorEl = document.createElement('div');
@@ -137,15 +138,24 @@ async function renderHomePage() {
     // We normalize the items so they match what the UI expects
     const phimLe = { items: (data.phimLe?.items || []).map(normalizeListItem) };
     const phimBo = { items: (data.phimBo?.items || []).map(normalizeListItem) };
-    const hoatHinh = { items: (data.hoatHinh?.items || []).map(normalizeListItem) };
     const trending = { items: (data.trending?.items || []).map(normalizeListItem) };
     const heroMovies = { items: (data.heroMovies || []).map(normalizeListItem) };
 
     // Clear skeleton
     page.innerHTML = '';
 
+    // The hero's first backdrop is the LCP candidate — hint the browser to
+    // fetch it immediately, before HeroSlider even builds the DOM for it.
+    if (heroMovies.items[0]) {
+      const preload = document.createElement('link');
+      preload.rel = 'preload';
+      preload.as = 'image';
+      preload.fetchPriority = 'high';
+      preload.href = getBackdropUrl(heroMovies.items[0]);
+      document.head.appendChild(preload);
+    }
 
-    const heroCleanup = renderHero(page, heroMovies.items);
+    const heroCleanup = renderHeroSlider(page, heroMovies.items);
 
     // Carousels
     renderCarousel(page, {
@@ -153,6 +163,7 @@ async function renderHomePage() {
       items: newMovies.items,
       seeAllLink: '/danh-sach/phim-moi-cap-nhat',
       showRank: true,
+      priorityCount: 3,
     });
 
     if (trending.items.length) {
@@ -163,22 +174,26 @@ async function renderHomePage() {
       });
     }
 
-    renderCarousel(page, {
-      title: 'Phim Lẻ',
-      items: phimLe.items,
-      seeAllLink: '/danh-sach/phim-le',
+    // Below the fold on virtually every viewport — defer their DOM build
+    // (and poster image requests) until the user scrolls near them.
+    const phimLePlaceholder = document.createElement('div');
+    page.appendChild(phimLePlaceholder);
+    const phimLeCleanup = mountWhenVisible(phimLePlaceholder, () => {
+      renderCarousel(phimLePlaceholder, {
+        title: 'Phim Lẻ',
+        items: phimLe.items,
+        seeAllLink: '/danh-sach/phim-le',
+      });
     });
 
-    renderCarousel(page, {
-      title: 'Phim Bộ',
-      items: phimBo.items,
-      seeAllLink: '/danh-sach/phim-bo',
-    });
-
-    renderCarousel(page, {
-      title: 'Hoạt Hình',
-      items: hoatHinh.items,
-      seeAllLink: '/danh-sach/hoat-hinh',
+    const phimBoPlaceholder = document.createElement('div');
+    page.appendChild(phimBoPlaceholder);
+    const phimBoCleanup = mountWhenVisible(phimBoPlaceholder, () => {
+      renderCarousel(phimBoPlaceholder, {
+        title: 'Phim Bộ',
+        items: phimBo.items,
+        seeAllLink: '/danh-sach/phim-bo',
+      });
     });
 
     // Footer
@@ -186,6 +201,8 @@ async function renderHomePage() {
 
     return () => {
       if (heroCleanup) heroCleanup();
+      phimLeCleanup();
+      phimBoCleanup();
     };
   } catch (err) {
     page.innerHTML = '';
@@ -203,12 +220,13 @@ async function renderHomePage() {
 }
 
 // ─── Movie Detail Page ──────────────────────────────────
-function renderDetailPage({ params }) {
+async function renderDetailPage({ params }) {
   const page = getPageContainer();
   const detailWrap = document.createElement('div');
   page.appendChild(detailWrap);
-  renderMovieDetail(detailWrap, params.slug);
+  const recCleanup = await renderMovieDetail(detailWrap, params.slug);
   renderFooter(page);
+  return recCleanup;
 }
 
 // ─── Category / List Page ───────────────────────────────
@@ -226,14 +244,14 @@ async function renderListPage({ params, query }) {
   };
 
   if (type === 'phim-moi-cap-nhat') {
-    await renderCategoryGrid(page, {
+    await renderGrid(page, {
       type: 'danh-sach',
       fetchFn: (p) => getNewMovies(p),
       title: typeNames[type] || type,
       currentPage,
     });
   } else {
-    await renderCategoryGrid(page, {
+    await renderGrid(page, {
       type: 'danh-sach',
       fetchFn: (p) => getMoviesByType(type, p),
       title: typeNames[type] || type,
@@ -248,7 +266,7 @@ async function renderListPage({ params, query }) {
 async function renderGenrePage({ params, query }) {
   const page = getPageContainer();
   const currentPage = query.page ? parseInt(query.page, 10) : 1;
-  await renderCategoryGrid(page, {
+  await renderGrid(page, {
     type: 'the-loai',
     fetchFn: (p) => getMoviesByGenre(params.slug, p),
     title: params.slug.replace(/-/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()),
@@ -261,7 +279,7 @@ async function renderGenrePage({ params, query }) {
 async function renderCountryPage({ params, query }) {
   const page = getPageContainer();
   const currentPage = query.page ? parseInt(query.page, 10) : 1;
-  await renderCategoryGrid(page, {
+  await renderGrid(page, {
     type: 'quoc-gia',
     fetchFn: (p) => getMoviesByCountry(params.slug, p),
     title: params.slug.replace(/-/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()),

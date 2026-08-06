@@ -1,18 +1,70 @@
 /**
- * Hero banner - auto-rotating top 5 trending movies with crossfade.
+ * Heroslider - auto-rotating top 20 weekly-trending movies with crossfade.
+ * Code name: "Heroslider". Visible label: "Phim Hot Trong Tuần".
  */
-import { posterUrl, thumbUrl } from '../api/ophim.js';
-import { navigate } from '../router.js';
+import { posterUrl, thumbUrl, upstreamFallback, attachImageFallback } from '../../api/ophim.js';
+import { navigate } from '../../router.js';
+import { applyImagePolicy } from '../../lib/image.js';
 
 const ROTATE_INTERVAL = 8000;
-const MAX_SLIDES = 5;
+const MAX_SLIDES = 20;
+const SLIDER_TITLE = 'Phim Hot Trong Tuần';
 
-function getBackdropUrl(movie) {
-  return thumbUrl(movie.thumb_url || movie.poster_url);
+// Desktop (>768px) gets the landscape /d poster_url; mobile gets the portrait
+// /m thumb_url. The variant is baked into the signed URL, so we pick the field
+// by viewport rather than rewriting the path.
+const DESKTOP_MQ = window.matchMedia('(min-width: 769px)');
+
+export function getBackdropUrl(movie) {
+  return DESKTOP_MQ.matches
+    ? posterUrl(movie.poster_url || movie.thumb_url)
+    : thumbUrl(movie.thumb_url || movie.poster_url);
 }
 
-function getPosterUrl(movie) {
-  return posterUrl(movie.poster_url || movie.thumb_url);
+// Rail slot renders at 42px wide (30px mobile, see .hero__rail-poster in
+// components.css) but thumb_url is a w500 TMDB poster — ~99KB average
+// (see state.md audit) for a 42px box. w154 covers up to DPR 3 at that size
+// and is mirrored alongside every w500 poster (worker/lib/images.js
+// addW154Sibling), so rewrite to it here rather than loading w500 and
+// discarding 90% of the pixels. Only matches this exact TMDB path shape —
+// OPhim R2 keys look like `ophim/w500/...` (worker/lib/images.js
+// objectKeyFor), which this regex doesn't match, so they pass through
+// untouched (no w154 sibling exists for OPhim; not in scope here).
+const TMDB_W500_RE = /\/t\/p\/w500\//;
+function toRailSize(url) {
+  return TMDB_W500_RE.test(url) ? url.replace(TMDB_W500_RE, '/t/p/w154/') : url;
+}
+
+// Rail slot is portrait (aspect-ratio 2/3) — use the /m thumb_url, not the
+// landscape poster_url.
+function getRailThumbUrl(movie) {
+  return toRailSize(thumbUrl(movie.thumb_url || movie.poster_url));
+}
+
+// A background-image has no error event, so probe the URL and swap to the
+// upstream origin if the R2 copy is missing (see upstreamFallback). The probe
+// and the CSS background share one request — the browser dedupes them.
+function setBackdrop(el, movie) {
+  const url = getBackdropUrl(movie);
+  el.style.backgroundImage = `url(${url})`;
+  const upstream = upstreamFallback(url);
+  if (!upstream) return;
+  const probe = new Image();
+  probe.addEventListener('error', () => {
+    el.style.backgroundImage = `url(${upstream})`;
+  });
+  probe.src = url;
+}
+
+// Only the active slide + the one it's most likely to rotate/navigate to next
+// carry a real network request. The other ~18 backdrops stay empty until
+// goToSlide() reaches them — avoids firing ~20 full-size backdrop requests on
+// every home page load.
+function ensureBackdrop(contentElements, slides, index) {
+  const el = contentElements[index];
+  if (!el || el.backdropLoaded) return;
+  el.backdropLoaded = true;
+  setBackdrop(el.backdrop, slides[index]);
 }
 
 function getScore(movie) {
@@ -23,6 +75,14 @@ function getScore(movie) {
     movie.imdb;
 
   const score = Number(rawScore);
+  if (!Number.isFinite(score) || score <= 0) return '';
+  return score.toFixed(1);
+}
+
+// TMDB rating is what we display site-wide; getScore (imdb) is retained for the
+// catalog ranking algorithm (OPhim's imdb data is too sparse to show).
+function getTmdbScore(movie) {
+  const score = Number(movie.vote_average);
   if (!Number.isFinite(score) || score <= 0) return '';
   return score.toFixed(1);
 }
@@ -43,7 +103,7 @@ function chevronIcon(direction) {
  * @param {Array} movies - Array of movie items from API.
  * @returns {Function} cleanup - clears the auto-rotation interval.
  */
-export function renderHero(container, movies) {
+export function renderHeroSlider(container, movies) {
   const slides = movies.slice(0, MAX_SLIDES);
   if (slides.length === 0) return () => {};
 
@@ -52,7 +112,7 @@ export function renderHero(container, movies) {
 
   const hero = document.createElement('section');
   hero.className = 'hero';
-  hero.setAttribute('aria-label', 'Top 5 phim thịnh hành');
+  hero.setAttribute('aria-label', SLIDER_TITLE);
 
   const contentElements = [];
   const railButtons = [];
@@ -61,7 +121,6 @@ export function renderHero(container, movies) {
     const backdrop = document.createElement('div');
     backdrop.className = 'hero__backdrop';
     if (index === 0) backdrop.classList.add('hero__backdrop--active');
-    backdrop.style.backgroundImage = `url(${getBackdropUrl(movie)})`;
     hero.appendChild(backdrop);
 
     const overlay = document.createElement('div');
@@ -95,11 +154,11 @@ export function renderHero(container, movies) {
       meta.appendChild(year);
     }
 
-    const score = getScore(movie);
+    const score = getTmdbScore(movie);
     if (score) {
       const rating = document.createElement('span');
       rating.className = 'hero__rating';
-      rating.innerHTML = `<span>IMDb</span> ${score}`;
+      rating.innerHTML = `<span>TMDB</span> ${score}`;
       meta.appendChild(rating);
     }
 
@@ -118,12 +177,6 @@ export function renderHero(container, movies) {
     }
 
     content.appendChild(meta);
-
-    const desc = document.createElement('p');
-    desc.className = 'hero__description';
-    const descText = [movie.name, movie.origin_name].filter(Boolean).join(' - ');
-    desc.textContent = descText.length > 150 ? `${descText.slice(0, 147)}...` : descText;
-    content.appendChild(desc);
 
     const btnGroup = document.createElement('div');
     btnGroup.className = 'hero__buttons';
@@ -160,26 +213,39 @@ export function renderHero(container, movies) {
   const rail = document.createElement('div');
   rail.className = 'hero__rail';
 
+  const railHeader = document.createElement('div');
+  railHeader.className = 'hero__rail-header';
+  railHeader.innerHTML = `
+    <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true">
+      <path d="M12 2c.6 3-1.4 4.6-3 6.1S6 11.6 6 14a6 6 0 0012 0c0-2-1-4-2.6-5.6C13.9 7 13.5 4.6 12 2zm0 17a3 3 0 01-3-3c0-1.3.7-2.4 1.7-3 .1 1 .8 1.7 1.6 2 1-.4 1.5-1.3 1.6-2.5.8.9 1.1 1.9 1.1 3.5a3 3 0 01-3 3z"></path>
+    </svg>
+    <span>${SLIDER_TITLE}</span>
+  `;
+  rail.appendChild(railHeader);
+
   slides.forEach((movie, index) => {
     const item = document.createElement('button');
     item.className = 'hero__rail-item';
     if (index === 0) item.classList.add('hero__rail-item--active');
     item.setAttribute('aria-label', `Chọn phim thứ ${index + 1}: ${movie.name}`);
-    const score = getScore(movie);
+    const score = getTmdbScore(movie);
     item.innerHTML = `
       <span class="hero__rail-rank">${index + 1}</span>
       <span class="hero__rail-poster">
-        <img src="${getPosterUrl(movie)}" alt="${movie.name}">
+        <img src="${getRailThumbUrl(movie)}" alt="${movie.name}" loading="lazy">
       </span>
       <span class="hero__rail-copy">
         <span class="hero__rail-title">${movie.name}</span>
-        ${score ? `<span class="hero__rail-score"><span>IMDb</span> ${score}</span>` : ''}
+        ${score ? `<span class="hero__rail-score"><span>TMDB</span> ${score}</span>` : ''}
       </span>
     `;
     item.addEventListener('click', () => {
       goToSlide(index);
       resetAutoRotate();
     });
+    const railImg = item.querySelector('img');
+    applyImagePolicy(railImg, { priority: index === 0 });
+    attachImageFallback(railImg);
     rail.appendChild(item);
     railButtons.push(item);
   });
@@ -217,12 +283,23 @@ export function renderHero(container, movies) {
     railButtons[currentIndex].classList.remove('hero__rail-item--active');
 
     currentIndex = index;
+    ensureBackdrop(contentElements, slides, currentIndex);
+    ensureBackdrop(contentElements, slides, (currentIndex + 1) % slides.length);
 
     const next = contentElements[currentIndex];
     next.backdrop.classList.add('hero__backdrop--active');
     next.overlay.classList.add('hero__overlay--active');
     next.content.classList.add('hero__content--active');
     railButtons[currentIndex].classList.add('hero__rail-item--active');
+    // Scroll only within the rail, never the page
+    const btn = railButtons[currentIndex];
+    const railEl = btn.closest('.hero__rail') || btn.parentElement;
+    if (railEl) {
+      const btnTop = btn.offsetTop - railEl.offsetTop;
+      const btnBot = btnTop + btn.offsetHeight;
+      if (btnTop < railEl.scrollTop) railEl.scrollTop = btnTop;
+      else if (btnBot > railEl.scrollTop + railEl.clientHeight) railEl.scrollTop = btnBot - railEl.clientHeight;
+    }
   }
 
   function nextSlide() {
@@ -234,10 +311,33 @@ export function renderHero(container, movies) {
     intervalId = setInterval(nextSlide, ROTATE_INTERVAL);
   }
 
+  // Swap each *already-loaded* backdrop to the correct variant when crossing
+  // the breakpoint — slides that haven't loaded yet will pick the right
+  // variant themselves when ensureBackdrop() first reaches them.
+  function applyBackdrops() {
+    contentElements.forEach((el, i) => {
+      if (el.backdropLoaded) setBackdrop(el.backdrop, slides[i]);
+    });
+  }
+  DESKTOP_MQ.addEventListener('change', applyBackdrops);
+
+  ensureBackdrop(contentElements, slides, 0);
+  if (slides.length > 1) {
+    // Prefetch slide 1 once the browser is idle so the first auto-rotation
+    // doesn't have to wait on a cold fetch.
+    const prefetchNext = () => ensureBackdrop(contentElements, slides, 1);
+    if ('requestIdleCallback' in window) {
+      window.requestIdleCallback(prefetchNext, { timeout: 3000 });
+    } else {
+      setTimeout(prefetchNext, 1500);
+    }
+  }
+
   intervalId = setInterval(nextSlide, ROTATE_INTERVAL);
   container.appendChild(hero);
 
   return function cleanup() {
     clearInterval(intervalId);
+    DESKTOP_MQ.removeEventListener('change', applyBackdrops);
   };
 }

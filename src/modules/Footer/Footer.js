@@ -37,9 +37,9 @@ const COLUMNS = [
   {
     title: 'Thông Tin',
     items: [
-      { type: 'text', content: 'Film Bluesia' },
-      { type: 'text', content: 'Xem phim trực tuyến miễn phí' },
-      { type: 'text', content: 'Liên hệ: contact@filmbluesia.com' },
+      { type: 'text', content: 'Dự án cá nhân phi lợi nhuận, phục vụ mục đích học tập.' },
+      { type: 'text', content: 'Website không lưu trữ tệp phim; nội dung được dẫn từ máy chủ của bên thứ ba.' },
+      { type: 'text', content: 'Vấn đề bản quyền, vui lòng liên hệ: contact@filmbluesia.com để gỡ bỏ.' },
     ],
   },
 ];
@@ -109,6 +109,13 @@ export function renderFooter(container) {
   copyright.className = 'footer__copyright';
   copyright.textContent = '© 2024 Film Bluesia. All rights reserved.';
   bottomBar.appendChild(copyright);
+
+  // TMDB attribution — required by the TMDB API terms of use.
+  const attribution = document.createElement('p');
+  attribution.className = 'footer__attribution';
+  attribution.textContent =
+    'This product uses the TMDB API but is not endorsed or certified by TMDB.';
+  bottomBar.appendChild(attribution);
 
   footer.appendChild(bottomBar);
 

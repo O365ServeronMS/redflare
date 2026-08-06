@@ -1,15 +1,15 @@
 /**
- * OPhim API Client
- * Base: https://ophim1.com
- * Images: signed URLs via https://img.bluesia.net (signed by Worker)
+ * Catalog API client
+ * Base: same-origin /api/* — the Worker (worker/index.js) builds every catalog
+ * response itself (KKPhim + TMDB, cached in Cache API / KV / D1). There is no
+ * VPS behind it any more; the old VPS host was img.bluesia.net (retired
+ * 2026-08-01), a different thing from the R2 image host reusing that same
+ * hostname since the 2026-08 domain migration — see R2_BASE below.
  */
 
-const API_BASE = 'https://ophim1.com';
-const IMAGE_CACHE_BASE = 'https://img.bluesia.net';
-// Catalog data (list/genre/country/detail) is fetched from the VPS catalog-api,
-// which signs image URLs and caches in Valkey — keeping the phim Worker out of
-// the per-request path. Home-data still comes from the Worker (see main.js).
-const CATALOG_BASE = IMAGE_CACHE_BASE;
+// Empty on purpose: every call site below already prefixes its path with
+// '/api/...', so this just makes the fetch same-origin relative.
+const CATALOG_BASE = '';
 
 // Simple in-memory cache with TTL (5 minutes)
 const cache = new Map();
@@ -47,7 +47,6 @@ export async function getNewMovies(page = 1) {
   return {
     items: data.items || [],
     pagination: data.pagination || {},
-    pathImage: IMAGE_CACHE_BASE,
   };
 }
 
@@ -70,7 +69,8 @@ export async function getMoviesByType(type, page = 1) {
 }
 
 /**
- * Get home-page data (hero ranking + carousels), built and signed by catalog-api.
+ * Get home-page data (hero ranking + carousels). Built by the Worker's hourly
+ * cron into KV; this route just reads it.
  * @returns {Promise<Object>}
  */
 export async function getHomeData() {
@@ -83,13 +83,11 @@ export async function getHomeData() {
  * @returns {Promise<Object>}
  */
 export async function getMovieDetail(slug) {
-  // Route through catalog-api (VPS) so images are signed before reaching the client
   const data = await fetchJson(`${CATALOG_BASE}/api/movie/${slug}`);
   const item = data.data?.item || data.item || data.movie || {};
   return {
     ...item,
     episodes: item.episodes || data.episodes || data.data?.episodes || [],
-    cdnImage: IMAGE_CACHE_BASE,
   };
 }
 
@@ -101,31 +99,13 @@ export async function getMovieDetail(slug) {
  */
 export async function searchMovies(keyword, page = 1) {
   const data = await fetchJson(
-    `${API_BASE}/v1/api/tim-kiem?keyword=${encodeURIComponent(keyword)}&page=${page}`
+    `${CATALOG_BASE}/api/search?keyword=${encodeURIComponent(keyword)}&page=${page}`
   );
   const d = data.data || data;
   return {
     items: (d.items || []).map(normalizeListItem),
     pagination: d.params?.pagination || {},
   };
-}
-
-/**
- * Get all genres
- * @returns {Promise<Array<{_id: string, name: string, slug: string}>>}
- */
-export async function getGenres() {
-  const data = await fetchJson(`${API_BASE}/v1/api/the-loai`);
-  return data.data?.items || data.items || [];
-}
-
-/**
- * Get all countries
- * @returns {Promise<Array<{_id: string, name: string, slug: string}>>}
- */
-export async function getCountries() {
-  const data = await fetchJson(`${API_BASE}/v1/api/quoc-gia`);
-  return data.data?.items || data.items || [];
 }
 
 /**
@@ -156,16 +136,79 @@ export async function getMoviesByCountry(countrySlug, page = 1) {
   };
 }
 
-// --- Image URL helpers ---
-// Worker signs all image URLs before they reach the client.
-// These functions are now pass-throughs — URLs are always full https:// signed URLs.
-
-export function posterUrl(path) {
-  return path || '';
+/**
+ * Get recommendations ("Bạn cũng có thể thích") for a TMDB title.
+ * Resolved by the Worker from TMDB recommendations, cached 30 days in D1.
+ * Media type matters: TMDB ids are not unique across movie/tv, so the Worker
+ * must know which endpoint (/movie or /tv) to query.
+ * @param {string|number} tmdbId
+ * @param {string} [type] OPhim tmdb.type — 'tv' or 'movie' (default)
+ * @returns {Promise<Array>}
+ */
+export async function getRecommendation(tmdbId, type = 'movie') {
+  if (!tmdbId) return [];
+  const mediaType = type === 'tv' ? 'tv' : 'movie';
+  const data = await fetchJson(`${CATALOG_BASE}/api/recommendation/${mediaType}/${tmdbId}`);
+  return (data.items || []).map(normalizeListItem);
 }
 
-export function thumbUrl(path) {
-  return path || '';
+// --- Image URL helpers ---
+// The Worker already emits full https:// R2 URLs; posterUrl/thumbUrl are pure
+// passthroughs for both TMDB and KKPhim artwork (see below).
+
+// Artwork lives in R2 (img.bluesia.net), mirrored there by the Worker's
+// */10 cron (worker/lib/mirror.js). The copy is made in the background, so the
+// first viewer of a new title can arrive before it lands. Object keys mirror the
+// upstream path, so the origin URL is rebuildable from the R2 URL alone — that
+// is the fallback below.
+const R2_BASE = 'https://img.bluesia.net/';
+
+// posterUrl/thumbUrl used to wrap OPhim R2 urls in a Cloudflare Image
+// Transformation (`cdn-cgi/image/width=...`) here at serve time — OPhim had
+// no TMDB-style size variants of its own, so resizing had to happen
+// somewhere, and this was the only same-zone source Image Transformations
+// would accept (a transform request straight to img.ophim.live 403s). Since
+// 2026-08-06 that resize happened once, at MIRROR time, via wsrv.nl's `&w=`.
+//
+// Catalog source moved OPhim -> KKPhim same day (docs/plan-kkphim-migration.md,
+// OPhim was 500ing on every endpoint). KKPhim artwork arrives already
+// correctly sized, so it never needed the wsrv.nl resize step either — both
+// functions stay pure passthroughs. Kept as named functions rather than
+// inlined at every call site: every image-rendering call in this codebase
+// goes through one of these two, which is where serve-time processing would
+// go again if this project ever needs it.
+export function posterUrl(url) {
+  return url || '';
+}
+
+export function thumbUrl(url) {
+  return url || '';
+}
+
+// Exact client-side twin of worker/lib/images.js's upstreamForKey — the two
+// MUST stay in lockstep, or a not-yet-mirrored image's fallback breaks
+// silently. The kkphim/ branch runs before any .webp->.jpg swap for the same
+// reason it does server-side: KKPhim source extensions aren't uniformly
+// .jpg (see worker/lib/images.js module comment), so swapping first would
+// corrupt a genuinely-.webp KKPhim source's extension.
+export function upstreamFallback(url) {
+  if (!url || !url.startsWith(R2_BASE)) return '';
+  const key = url.slice(R2_BASE.length);
+  if (key.startsWith('kkphim/')) {
+    return `https://phimimg.com/${key.slice('kkphim/'.length)}`;
+  }
+  // TMDB source images are confirmed always `.jpg`; a `.webp` key is
+  // rebuilt by swapping the suffix back, not stripping it.
+  const base = key.endsWith('.webp') ? `${key.slice(0, -'.webp'.length)}.jpg` : key;
+  return `https://image.tmdb.org/${base}`;
+}
+
+// Point an <img> at its upstream origin if the R2 copy is not there yet.
+export function attachImageFallback(img) {
+  img.addEventListener('error', () => {
+    const upstream = upstreamFallback(img.src);
+    if (upstream) img.src = upstream;
+  });
 }
 
 // --- Normalize list item ---
@@ -190,8 +233,7 @@ export function normalizeListItem(item) {
     country: item.country || [],
     tmdb: item.tmdb || {},
     imdb: item.imdb || {},
+    vote_average: item.vote_average,
     modified: item.modified || {},
   };
 }
-
-export { API_BASE, IMAGE_CACHE_BASE };

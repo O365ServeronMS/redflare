@@ -4,3 +4,12 @@ dist/
 .env
 .dev.vars
 .DS_Store
+
+# AI assistant context / memory — kept local, not in the repo
+# (CLAUDE.md is tracked — it carries project guidance)
+CLAUDE.local.md
+agents.md
+AGENTS.md
+.claude/
+**/memory/
+state.md

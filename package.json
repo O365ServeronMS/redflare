@@ -7,13 +7,14 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "start": "wrangler dev"
+    "start": "wrangler dev --remote"
   },
   "devDependencies": {
-    "vite": "^6.3.5",
-    "wrangler": "^4.101.0"
+    "vite": "^8.1.0",
+    "wrangler": "^4.116.0"
   },
   "dependencies": {
+    "artplayer": "^5.4.0",
     "hls.js": "^1.6.16"
   }
 }

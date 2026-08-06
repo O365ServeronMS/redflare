@@ -3,9 +3,12 @@
  * Fetches and renders all movie metadata, episodes, and player integration.
  */
 
-import { getMovieDetail, posterUrl, thumbUrl } from '../api/ophim.js';
+import { getMovieDetail, posterUrl, thumbUrl, attachImageFallback } from '../api/ophim.js';
 import { navigate } from '../router.js';
-import { renderPlayer } from './Player.js';
+import { renderPlayer } from '../modules/Player/Player.js';
+import { renderRecommendation } from '../modules/Recommendation/Recommendation.js';
+import { applyImagePolicy } from '../lib/image.js';
+import { mountWhenVisible } from '../lib/lazyMount.js';
 
 function getEpisodeRank(ep) {
   const name = String(ep?.name || '').trim().toLowerCase();
@@ -137,7 +140,9 @@ export async function renderMovieDetail(container, slug) {
     thumb.className = 'detail__thumb';
     thumb.src = thumbUrl(movie.thumb_url);
     thumb.alt = movie.name || '';
-    thumb.loading = 'lazy';
+    // Above-the-fold on the detail page — this is the LCP candidate here.
+    applyImagePolicy(thumb, { priority: true });
+    attachImageFallback(thumb);
     heroInner.appendChild(thumb);
     banner.classList.add('hero--has-thumb');
     detail.classList.add('detail--has-thumb');
@@ -169,6 +174,13 @@ export async function renderMovieDetail(container, slug) {
     year.className = 'hero__year';
     year.textContent = movie.year;
     meta.appendChild(year);
+  }
+
+  if (movie.vote_average) {
+    const rating = document.createElement('span');
+    rating.className = 'hero__badge hero__badge--rating';
+    rating.textContent = `TMDB ${movie.vote_average}`;
+    meta.appendChild(rating);
   }
 
   if (movie.quality) {
@@ -302,24 +314,6 @@ export async function renderMovieDetail(container, slug) {
     metadataGroup.appendChild(castRow);
   }
 
-  // ---- Director ----
-  if (Array.isArray(movie.director) && movie.director.length > 0) {
-    const dirRow = document.createElement('div');
-    dirRow.className = 'detail__crew';
-
-    const dirLabel = document.createElement('span');
-    dirLabel.className = 'detail__crew-label';
-    dirLabel.textContent = 'Đạo diễn: ';
-    dirRow.appendChild(dirLabel);
-
-    const dirValue = document.createElement('span');
-    dirValue.className = 'detail__crew-value';
-    dirValue.textContent = movie.director.join(', ');
-    dirRow.appendChild(dirValue);
-
-    metadataGroup.appendChild(dirRow);
-  }
-
   if (metadataGroup.hasChildNodes()) {
     info.appendChild(metadataGroup);
   }
@@ -380,7 +374,9 @@ export async function renderMovieDetail(container, slug) {
         m3u8Url: ep.link_m3u8 || '',
         serverName: server.server_name || `Server ${sIdx + 1}`,
         episodeName: ep.name || 'Full',
-        backdropUrl: posterUrl(movie.poster_url)
+        backdropUrl: posterUrl(movie.poster_url),
+        movieName: movie.name,
+        posterUrl: movie.thumb_url ? thumbUrl(movie.thumb_url) : ''
       });
 
       playerMount.scrollIntoView({ behavior: 'smooth', block: 'center' });
@@ -447,4 +443,15 @@ export async function renderMovieDetail(container, slug) {
   detail.appendChild(body);
 
   container.appendChild(detail);
+
+  // Recommendation sits at the very bottom of the page and needs its own
+  // network round-trip — defer both the request and the render until the
+  // user scrolls near it instead of firing on every detail-page load.
+  const recPlaceholder = document.createElement('div');
+  detail.appendChild(recPlaceholder);
+  const recCleanup = mountWhenVisible(recPlaceholder, () => {
+    renderRecommendation(recPlaceholder, movie);
+  });
+
+  return recCleanup;
 }
