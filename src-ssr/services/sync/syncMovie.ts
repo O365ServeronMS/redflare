@@ -1,8 +1,10 @@
+import { cache } from 'cloudflare:workers';
 import type { Env } from '../../types/env';
 import { MovieRepository } from '../../repositories/movieRepository';
 import { EpisodeRepository } from '../../repositories/episodeRepository';
 import { RecommendationRepository } from '../../repositories/recommendationRepository';
 import { TaxonomyRepository } from '../../repositories/taxonomyRepository';
+import { SearchRepository } from '../../repositories/searchRepository';
 import { KkphimClient } from './kkphimClient';
 import { TmdbClient } from './tmdbClient';
 import { normalizeMovie } from './normalize';
@@ -33,6 +35,7 @@ export async function syncOneMovie(
     episode: EpisodeRepository;
     recommendation: RecommendationRepository;
     taxonomy: TaxonomyRepository;
+    search: SearchRepository;
   }
 ): Promise<SyncOneResult> {
   try {
@@ -63,9 +66,32 @@ export async function syncOneMovie(
       movie.recommendationTargets.map((t, i) => ({ targetTmdbId: t.tmdbId, targetType: t.tmdbType, sortOrder: i }))
     );
     await repos.taxonomy.syncMovieTaxonomy(slug, movie.genres, movie.countries);
+    await repos.search.indexMovie(slug, movie.title, movie.originalTitle);
 
     const rowsWritten =
       written + movie.episodes.length + movie.recommendationTargets.length + movie.genres.length * 2 + movie.countries.length * 2;
+
+    // Purges detail + player (both tagged `movie:<slug>`, Phase 5). List/
+    // genre/country pages that include this title are NOT purged here --
+    // there's no bounded way to know every listing a movie could appear on
+    // without querying them, so those rely on their own 60s max-age to
+    // pick up the change instead of exact invalidation.
+    //
+    // Wrapped in try/catch, not just `.catch()` on the promise -- found
+    // 2026-08-07 (Phase F3 verification) that cache.purge() throws
+    // SYNCHRONOUSLY ("cache.purge is not a function") under
+    // `wrangler dev --remote`, before it ever returns a promise for
+    // `.catch()` to attach to. That crashed every single sync attempted
+    // through dev preview, even though real deployed production has been
+    // writing successfully the whole time (movie count climbing steadily
+    // across this session) -- Workers Caching's purge API isn't fully
+    // simulated in the preview tunnel. A purge failing should never cost a
+    // real write that already succeeded.
+    try {
+      await cache.purge({ tags: [`movie:${slug}`] });
+    } catch {
+      /* best-effort -- see note above */
+    }
 
     return { slug, outcome: 'written', rowsWritten };
   } catch {

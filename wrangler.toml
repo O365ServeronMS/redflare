@@ -3,12 +3,9 @@ compatibility_date = "2026-08-01"
 workers_dev = false
 preview_urls = false
 
-# nodejs_compat: the SSR rearchitecture (docs/plan-ssr-rearchitecture.md,
-# docs/adr/0002-no-vps-ssr-architecture.md) replaces the SPA + JSON-API
-# worker (worker/index.js, removed) with a server-rendering Hono app
-# (src-ssr/index.ts). global_fetch_strictly_public is gone with it -- that
-# flag only existed for the old edge-warming cron (worker/lib/warm.js
-# runEdgeWarm), which has no equivalent here.
+# nodejs_compat supports the Hono/TypeScript Worker runtime. The old
+# global_fetch_strictly_public flag belonged to the retired edge-warming
+# architecture and has no equivalent in the current D1-backed Worker.
 compatibility_flags = ["nodejs_compat"]
 
 # Pin the custom domain in config so each deploy re-attaches it — avoids the site
@@ -17,52 +14,102 @@ routes = [
   { pattern = "phim.bluesia.net", custom_domain = true },
 ]
 
-# src-ssr/index.ts: reads D1 directly and renders HTML server-side, no
-# runtime calls to KKPhim/TMDB (ADR-0002 Principle 3). Cutover landed
-# 2026-08-07 before Phase 3-6 of the plan were built -- see
-# docs/state-ssr-rearchitecture.md for what that means is NOT yet served
-# (list/genre/country/search pages, recommendations, sitemap, cache/security
-# headers, static assets). Only /phim/:slug and /__sync/* are live.
+# src-ssr/index.ts now owns only JSON APIs, sitemap/robots, sync routes and
+# the scheduled handler. The premium Vite SPA in dist/ owns every browser
+# page; selective assets.run_worker_first below keeps dynamic routes out of
+# the SPA fallback.
 main = "src-ssr/index.ts"
 
-# No [assets] block: the old dist/ (Vite SPA build) is retired along with
-# worker/index.js. Keeping [assets] here would let Cloudflare's asset layer
-# intercept requests with the OLD dist/index.html (SPA-fallback) BEFORE this
-# Worker ever runs, which would silently resurrect dead /api/* calls instead
-# of the new SSR routes. Static asset serving returns in a later phase, once
-# there's something real to serve.
+# Workers Caching (Phase 5, closes ADR-0001 Action Item 7 / ADR-0002 Finding
+# 4) -- chosen over the Cache API this project used to run: a HIT never
+# invokes the Worker at all (no CPU billed, no D1 touched), and concurrent
+# misses for the same URL collapse into one Worker invocation instead of one
+# each -- the latter matters because D1 is single-threaded (Cloudflare docs:
+# "processes queries one at a time"), so a cold-cache burst on a popular
+# title used to mean N simultaneous D1 hits. src-ssr/cache/control.ts sets
+# Cache-Control/Cache-Tag per response; src-ssr/services/sync/syncMovie.ts
+# purges by tag when a title's data actually changes.
+[cache]
+enabled = true
 
-# DB: same redflare-db as before. Legacy tables from the SPA-era worker
-# (stale, idx, recs, mirrored, mirror_queue, popularity, cache_stats) were
-# dropped by migrations/0006_drop_legacy_tables.sql at cutover; the SSR
-# schema (movie, episode, recommendation, genre, country, genre_movie,
-# country_movie, sync_state) is migrations/0005_ssr_schema.sql.
+# Static Assets serves the Vite build and rewrites clean browser routes to
+# index.html. The explicit Worker-first list is mandatory: dynamic routes
+# must not be swallowed by the SPA fallback. Browser document routes also
+# pass through the Worker so it can return no-transform and prevent
+# Cloudflare-injected scripts from violating the strict CSP; fingerprinted
+# files are not listed and still bypass the Worker.
+[assets]
+directory = "dist"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+run_worker_first = [
+  "/api/*",
+  "/__sync/*",
+  "/sitemap.xml",
+  "/sitemap-*",
+  "/robots.txt",
+  "/",
+  "/phim/*",
+  "/danh-sach/*",
+  "/the-loai/*",
+  "/quoc-gia/*",
+  "/tim-kiem",
+  "/tim-kiem/",
+]
+
+# DB: recreated 2026-08-07 -- the original redflare-db (and the R2 bucket
+# below) were deleted directly by the account owner as part of the same
+# cleanup this cutover started, ahead of any code change on this side. New
+# database, new id, empty: migrations/0001-0004 (legacy schema) replay and
+# get dropped again by 0006, migrations/0005_ssr_schema.sql creates the
+# schema src-ssr/ actually uses. All prior synced data (the one test movie
+# from Phase 1/2 verification) is gone -- expected, nothing was backfilled
+# yet.
 [[d1_databases]]
 binding = "DB"
 database_name = "redflare-db"
-database_id = "6eaf211c-0fcb-4404-9cff-718048e7c0c7"
+database_id = "40c364b3-10a8-4d03-bd51-60debe94610a"
 
-# BUCKET: R2 bucket that used to serve mirrored artwork at img.bluesia.net.
-# Out of scope for this cutover (only worker/KV/D1 were touched) -- the SSR
-# code does not read or write it. Left bound rather than removed so a
-# decision about img.bluesia.net (DNS, existing cached URLs) isn't made as a
-# side effect of this change; revisit explicitly per ADR-0002 Finding 8.
-[[r2_buckets]]
-binding = "BUCKET"
-bucket_name = "redflare-r2"
+# R2 removed 2026-08-07 (account owner deleted the redflare-r2 bucket
+# directly) -- no [[r2_buckets]] binding here anymore. src-ssr/ never read
+# or wrote R2 to begin with (ADR-0002: images are hotlinked from
+# TMDB/phimimg, never mirrored), so this has no code-side effect. Any
+# lingering img.bluesia.net DNS/custom-domain attachment to the deleted
+# bucket is outside wrangler.toml's scope -- check the R2 dashboard if that
+# hostname needs cleaning up too.
 
-# Single cron: incremental sync (plan §2.1), matches src-ssr's scheduled()
-# handler. The old worker's hourly home-refresh and */10 mirror-drain crons
-# have no equivalent in the new architecture (no KV home cache, no R2
-# mirroring) and are gone with worker/lib/home.js and worker/lib/mirror.js.
+# BACKFILL_MODE: "free" (default, governed -- plan §2.2/§7) vs "burst"
+# (Workers Paid, D1's daily 100k-row-write cap doesn't apply on Paid, see
+# ADR-0002 Finding 2/2b). Left at "free" here deliberately -- I can't verify
+# from this side whether the account has actually upgraded to Paid yet, and
+# "burst" disables the write governor entirely. Flip the value below to
+# "burst" and redeploy once Paid is confirmed active; nothing else about the
+# backfill changes (services/sync/orchestrator.ts runBackfillTick reads this
+# same var either way, plan §7's "same code, only the governor differs").
+# MAX_STUBS: 0 (ADR-0002 Finding 3 / plan §0.2b) -- kept at zero while on
+# the Workers Paid trial. Stub-tier movies are the one thing in this schema
+# that could push D1 storage past the 500MB Free-plan ceiling before the
+# planned downgrade back to Free; raise this only after measuring real
+# database size against that threshold.
+[vars]
+BACKFILL_MODE = "free"
+MAX_STUBS = "0"
+
+# Single cron: drives BOTH incremental sync (plan §2.1) and, since
+# 2026-08-07, the Phase 7 backfill walk (services/sync/orchestrator.ts
+# runBackfillTick -- resumes from a D1 cursor each tick, no external
+# trigger needed, matches ADR-0002's "cron is the only thing allowed to
+# call TMDB/phimimg" principle). The old worker's hourly home-refresh and
+# */10 mirror-drain crons have no equivalent in the new architecture (no KV
+# home cache, no R2 mirroring) and are gone with worker/lib/home.js and
+# worker/lib/mirror.js.
 [triggers]
 crons = ["*/30 * * * *"]
 
 # SELF: service binding used by services/sync/orchestrator.ts to fan out
 # /__sync/batch/:n shards without a same-zone fetch() 522ing (same reasoning
 # as the retired worker/lib/home.js SELF usage). Points at this same worker
-# ("redflare") since the SSR code now runs directly on this Worker script,
-# not a separate one.
+# ("redflare") because the backend runs directly on this Worker script.
 [[services]]
 binding = "SELF"
 service = "redflare"

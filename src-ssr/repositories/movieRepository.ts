@@ -1,10 +1,16 @@
 import { chunkByParams } from '../db/chunk';
+import type { Cursor } from '../lib/cursor';
 import type { MovieRow, NormalizedMovie } from '../types/movie';
 
+export interface Page<T> {
+  items: T[];
+  nextCursor: Cursor | null;
+}
+
 // Columns bound per row in the upsert below. At D1's 100-param cap that's
-// 3 rows/statement (27 cols x 3 = 81, x4 would be 108 -- over) -- see
-// db/chunk.ts.
-const MOVIE_COLUMNS = 27;
+// still 3 rows/statement (29 cols x 3 = 87, x4 would be 116 -- over) -- see
+// db/chunk.ts. Re-check this arithmetic before adding another column.
+const MOVIE_COLUMNS = 29;
 
 function toRow(m: NormalizedMovie, hash: string, now: number) {
   return [
@@ -35,6 +41,8 @@ function toRow(m: NormalizedMovie, hash: string, now: number) {
     m.tier,
     hash,
     now,
+    JSON.stringify(m.actors),
+    m.popularity,
   ] as const;
 }
 
@@ -44,7 +52,7 @@ INSERT INTO movie (
   poster_path, thumb_path, poster_host, release_year, runtime, vote_average,
   vote_count, status, episode_current, quality, lang, type, genres_json,
   countries_json, has_stream, stream_count, youtube_trailer_key, tier,
-  source_hash, last_synced
+  source_hash, last_synced, actor_json, popularity
 ) VALUES ${'(' + Array(MOVIE_COLUMNS).fill('?').join(',') + ')'}
 ON CONFLICT(slug) DO UPDATE SET
   tmdb_id = excluded.tmdb_id,
@@ -72,7 +80,9 @@ ON CONFLICT(slug) DO UPDATE SET
   youtube_trailer_key = excluded.youtube_trailer_key,
   tier = excluded.tier,
   source_hash = excluded.source_hash,
-  last_synced = excluded.last_synced
+  last_synced = excluded.last_synced,
+  actor_json = excluded.actor_json,
+  popularity = excluded.popularity
 `;
 
 export class MovieRepository {
@@ -98,6 +108,17 @@ export class MovieRepository {
   async getBySlug(slug: string): Promise<MovieRow | null> {
     const rows = await this.getBySlugs([slug]);
     return rows[0] ?? null;
+  }
+
+  /** Phase 4's cheapest resolve step -- check the local catalog before
+   * ever calling KKPhim's /tmdb/ lookup. Uses idx_movie_tmdb
+   * (migrations/0005_ssr_schema.sql), the same index that exists
+   * specifically because tmdb_id isn't unique (ADR-0002 Finding 1). */
+  async getByTmdbRef(tmdbType: 'movie' | 'tv', tmdbId: number): Promise<MovieRow | null> {
+    return this.db
+      .prepare('SELECT * FROM movie WHERE tmdb_type = ? AND tmdb_id = ? LIMIT 1')
+      .bind(tmdbType, tmdbId)
+      .first<MovieRow>();
   }
 
   /** Only rows whose source_hash differs get written -- callers should
@@ -130,6 +151,130 @@ export class MovieRepository {
       for (const row of res.results ?? []) out.set(row.slug, row.source_hash);
     }
     return out;
+  }
+
+  /** Keyset-paginated listing for /danh-sach/:type (plan §3.1: no OFFSET --
+   * a deep-page crawl request would otherwise scan and bill every skipped
+   * row against the D1 rows-read quota). Fetches limit+1 to know whether a
+   * next page exists without a separate COUNT. */
+  async getPageByType(type: string, cursor: Cursor | null, limit: number): Promise<Page<MovieRow>> {
+    const sql = cursor
+      ? `SELECT * FROM movie WHERE type = ? AND (last_synced < ? OR (last_synced = ? AND slug > ?))
+         ORDER BY last_synced DESC, slug ASC LIMIT ?`
+      : `SELECT * FROM movie WHERE type = ? ORDER BY last_synced DESC, slug ASC LIMIT ?`;
+    const binds = cursor
+      ? [type, cursor.lastSynced, cursor.lastSynced, cursor.slug, limit + 1]
+      : [type, limit + 1];
+    const res = await this.db.prepare(sql).bind(...binds).all<MovieRow>();
+    const rows = res.results ?? [];
+    const items = rows.slice(0, limit);
+    const last = items[items.length - 1];
+    const nextCursor = rows.length > limit && last ? { lastSynced: last.last_synced, slug: last.slug } : null;
+    return { items, nextCursor };
+  }
+
+  /** Sitemap generation only (routes/sitemap.ts) -- the one legitimate use
+   * of OFFSET in this codebase. Every other listing route uses keyset
+   * pagination to protect the D1 rows-read quota from real user traffic
+   * (see getPageByType above); sitemaps are fetched by crawlers on a slow,
+   * infrequent cadence, not on every page view, so the OFFSET cost here is
+   * bounded and rare rather than proportional to site traffic. */
+  async getSitemapPage(offset: number, limit: number): Promise<{ slug: string; last_synced: number }[]> {
+    const res = await this.db
+      .prepare('SELECT slug, last_synced FROM movie WHERE tier = ? ORDER BY slug LIMIT ? OFFSET ?')
+      .bind('catalog', limit, offset)
+      .all<{ slug: string; last_synced: number }>();
+    return res.results ?? [];
+  }
+
+  /** Home page (/) -- most-recently-synced catalog titles, single flat
+   * query, no pagination (the home page is a fixed-size showcase, not a
+   * listing -- see /danh-sach/:type for the paginated version of "recent
+   * titles"). */
+  async getRecentMovies(limit: number): Promise<MovieRow[]> {
+    const res = await this.db
+      .prepare("SELECT * FROM movie WHERE tier = 'catalog' ORDER BY last_synced DESC LIMIT ?")
+      .bind(limit)
+      .all<MovieRow>();
+    return res.results ?? [];
+  }
+
+  /** Home "Phim Trending" rail (docs/plan-restore-spa-frontend.md F4). The
+   * old architecture ranked by TMDB's live trending endpoint at build time;
+   * runtime can't call that (ADR-0002 Principle 3), so we rank by the
+   * `popularity` snapshot captured at sync time (migration 0009). `NULLS
+   * LAST` keeps titles with no tmdb_id (thus no popularity) off the rail
+   * rather than sorting them first. */
+  async getTrending(limit: number): Promise<MovieRow[]> {
+    const res = await this.db
+      .prepare(
+        "SELECT * FROM movie WHERE tier = 'catalog' AND popularity IS NOT NULL ORDER BY popularity DESC LIMIT ?"
+      )
+      .bind(limit)
+      .all<MovieRow>();
+    return res.results ?? [];
+  }
+
+  /** Hero pool (docs/plan-restore-spa-frontend.md F4). Two filters beyond
+   * "popular catalog title":
+   *  - poster_path from image.tmdb.org: the hero renders a LANDSCAPE
+   *    backdrop (w1280). Titles carrying only a phimimg portrait poster
+   *    would stretch/distort in that slot, so they're excluded.
+   *  - type != 'hoathinh': matches the old behavior (CLAUDE.md -- the hero
+   *    pool filtered out animation).
+   * Ordered by popularity so the most prominent titles lead. */
+  async getHeroPool(limit: number): Promise<MovieRow[]> {
+    const res = await this.db
+      .prepare(
+        `SELECT * FROM movie
+         WHERE tier = 'catalog'
+           AND type != 'hoathinh'
+           AND poster_path LIKE '%image.tmdb.org%'
+           AND popularity IS NOT NULL
+         ORDER BY popularity DESC LIMIT ?`
+      )
+      .bind(limit)
+      .all<MovieRow>();
+    return res.results ?? [];
+  }
+
+  // ---- Legacy /api/* (docs/contract-legacy-api.md) -- OFFSET pagination ----
+  // Deliberate, documented exception to the "no OFFSET" rule the rest of
+  // this codebase follows (ADR-0002): Grid.js (src/modules/Grid/Grid.js)
+  // builds `?page=N` links directly and there is no way to change that
+  // without touching src/, which plan-restore-spa-frontend.md forbids.
+  // The cost is bounded by clamping page to [1, 200] at the route layer
+  // (src-ssr/api/routes.ts) -- worst case 200 x 24 = 4,800 rows scanned,
+  // trivial against the 5M rows-read/day quota.
+
+  /** `/api/list?type=phim-moi-cap-nhat` -- newest across every type. */
+  async getRecentMoviesOffset(page: number, limit: number): Promise<MovieRow[]> {
+    const res = await this.db
+      .prepare("SELECT * FROM movie WHERE tier = 'catalog' ORDER BY last_synced DESC LIMIT ? OFFSET ?")
+      .bind(limit, (page - 1) * limit)
+      .all<MovieRow>();
+    return res.results ?? [];
+  }
+
+  async countCatalog(): Promise<number> {
+    return this.countByTier('catalog');
+  }
+
+  /** `/api/list?type=<phim-le|phim-bo|hoat-hinh|tv-shows>` */
+  async getPageByTypeOffset(type: string, page: number, limit: number): Promise<MovieRow[]> {
+    const res = await this.db
+      .prepare('SELECT * FROM movie WHERE type = ? ORDER BY last_synced DESC LIMIT ? OFFSET ?')
+      .bind(type, limit, (page - 1) * limit)
+      .all<MovieRow>();
+    return res.results ?? [];
+  }
+
+  async countByType(type: string): Promise<number> {
+    const row = await this.db
+      .prepare('SELECT COUNT(*) as n FROM movie WHERE type = ?')
+      .bind(type)
+      .first<{ n: number }>();
+    return row?.n ?? 0;
   }
 
   async countByTier(tier: 'catalog' | 'stub'): Promise<number> {
