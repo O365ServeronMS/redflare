@@ -9,18 +9,27 @@
     "preview": "vite preview",
     "start": "wrangler dev --remote",
     "worker:typecheck": "tsc --project tsconfig.worker.json --noEmit",
+    "test:hero-snapshot": "node --test tests/heroSnapshotRepository.test.mjs",
+    "test:hero-refresh": "esbuild tests/heroSnapshotRefresh.test.mjs --bundle --platform=node --format=esm --alias:cloudflare:workers=./tests/cloudflareWorkersMock.mjs --external:miniflare --outfile=tests/heroSnapshotRefresh.bundle.mjs && node --test tests/heroSnapshotRefresh.bundle.mjs && node -e \"require('fs').rmSync('tests/heroSnapshotRefresh.bundle.mjs', { force: true })\"",
+    "test:hero-home-data": "esbuild tests/heroHomeData.test.mjs --bundle --platform=node --format=esm --alias:cloudflare:workers=./tests/cloudflareWorkersMock.mjs --external:miniflare --outfile=tests/heroHomeData.bundle.mjs && node --test tests/heroHomeData.bundle.mjs && node -e \"require('fs').rmSync('tests/heroHomeData.bundle.mjs', { force: true })\"",
+    "test:recommendation-safety": "esbuild tests/recommendationFailureSafety.test.mjs --bundle --platform=node --format=esm --alias:cloudflare:workers=./tests/cloudflareWorkersMock.mjs --external:miniflare --outfile=tests/recommendationFailureSafety.bundle.mjs && node --test tests/recommendationFailureSafety.bundle.mjs && node -e \"require('fs').rmSync('tests/recommendationFailureSafety.bundle.mjs', { force: true })\"",
+    "test:recommendation-refresh": "esbuild tests/recommendationRefresh.test.mjs --bundle --platform=node --format=esm --alias:cloudflare:workers=./tests/cloudflareWorkersMock.mjs --external:miniflare --outfile=tests/recommendationRefresh.bundle.mjs && node --test tests/recommendationRefresh.bundle.mjs && node -e \"require('fs').rmSync('tests/recommendationRefresh.bundle.mjs', { force: true })\"",
+    "test:recommendation-client": "node --test tests/recommendationClient.test.mjs",
+    "test:incremental-sync": "esbuild tests/incrementalSyncSafety.test.mjs --bundle --platform=node --format=esm --alias:cloudflare:workers=./tests/cloudflareWorkersMock.mjs --external:miniflare --outfile=tests/incrementalSyncSafety.bundle.mjs && node --test tests/incrementalSyncSafety.bundle.mjs && node -e \"require('fs').rmSync('tests/incrementalSyncSafety.bundle.mjs', { force: true })\"",
+    "test:season-poster": "esbuild tests/seasonPoster.test.mjs --bundle --platform=node --format=esm --outfile=tests/seasonPoster.bundle.mjs && node --test tests/seasonPoster.bundle.mjs && node -e \"require('fs').rmSync('tests/seasonPoster.bundle.mjs', { force: true })\"",
+    "test:image-policy": "node --test tests/imagePolicy.test.mjs",
     "db:migrate": "wrangler d1 migrations apply redflare-db --remote"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20260804.1",
     "typescript": "^7.0.2",
-    "vite": "^8.1.0",
-    "wrangler": "^4.116.0"
+    "vite": "^8.2.1",
+    "wrangler": "^4.120.0"
   },
   "dependencies": {
     "@fontsource/inter": "^5.3.0",
     "artplayer": "^5.4.0",
-    "hls.js": "^1.6.16",
-    "hono": "^4.13.0"
+    "hls.js": "^1.6.17",
+    "hono": "^4.13.1"
   }
 }

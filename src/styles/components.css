@@ -552,6 +552,12 @@
   background: #111111;
 }
 
+.hero__rail-poster picture {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
 .hero__rail-poster img {
   width: 100%;
   height: 100%;
@@ -952,6 +958,65 @@
 }
 
 /* ==========================================================================
+   RECOMMENDATION STATES
+   ========================================================================== */
+
+.recommendation {
+  margin-bottom: 40px;
+}
+
+.recommendation__skeleton-track {
+  display: flex;
+  gap: 8px;
+  overflow: hidden;
+  padding: 0 4%;
+}
+
+.recommendation__skeleton-card {
+  flex: 0 0 calc((100% - 40px) / 6);
+  aspect-ratio: 2 / 3;
+  background: linear-gradient(90deg, #1a1a1a 25%, #2a2a2a 50%, #1a1a1a 75%);
+  background-size: 200% 100%;
+  animation: shimmer 1.5s infinite linear;
+  border-radius: 4px;
+}
+
+.recommendation--error {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 0 4%;
+  color: var(--color-silver);
+}
+
+.recommendation__error-message {
+  margin: 0;
+}
+
+.recommendation__retry {
+  min-height: 36px;
+  padding: 8px 14px;
+  border-radius: var(--radius-buttons);
+  background: rgba(255, 255, 255, 0.16);
+  color: var(--color-chalk-white);
+  font-weight: var(--font-weight-bold);
+}
+
+.recommendation__retry:hover {
+  background: rgba(255, 255, 255, 0.25);
+}
+
+@media (max-width: 768px) {
+  .recommendation__skeleton-card {
+    flex-basis: calc((100% - 12px) / 2);
+  }
+
+  .recommendation--error {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+}
+/* ==========================================================================
    MOVIE CARD
    ========================================================================== */
 
@@ -974,6 +1039,11 @@
 .movie-card:hover {
   transform: scale(1.05);
   z-index: 3;
+}
+
+.movie-card > picture {
+  display: block;
+  width: 100%;
 }
 
 .movie-card__poster {
@@ -1059,6 +1129,21 @@
   padding: 2px 6px;
   border-radius: 2px;
   z-index: 2;
+}
+
+.movie-card__season {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 2;
+  padding: 2px 6px;
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  border-radius: 2px;
+  background: rgba(0, 0, 0, 0.72);
+  color: #ffffff;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.2;
 }
 
 .movie-card__rank {
@@ -1699,6 +1784,14 @@
     border-radius: 2px;
   }
 
+  .movie-card__season {
+    top: 4px;
+    right: 4px;
+    padding: 2px 4px;
+    font-size: 8.5px;
+    border-radius: 2px;
+  }
+
   .category-grid__grid {
     grid-template-columns: repeat(2, 1fr);
     gap: 8px;
@@ -1775,6 +1868,22 @@
   align-items: center;
   gap: 24px;
   margin-bottom: 48px;
+}
+
+.search-overlay__turnstile {
+  position: absolute;
+  inset: 0 auto auto 0;
+  pointer-events: none;
+}
+
+.search-overlay__verification-error {
+  margin: -24px 0 24px;
+  color: #ff8a8f;
+  font-size: 14px;
+}
+
+.search-overlay__verification-error[hidden] {
+  display: none;
 }
 
 .search-overlay__input-wrapper {

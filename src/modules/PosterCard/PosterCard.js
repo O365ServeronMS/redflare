@@ -3,7 +3,13 @@
  */
 import { thumbUrl, posterUrl, upstreamFallback } from '../../api/ophim.js';
 import { navigate } from '../../router.js';
-import { applyImagePolicy, toTmdbW185 } from '../../lib/image.js';
+import {
+  RESPONSIVE_IMAGE_VARIANTS,
+  applyImagePolicy,
+  createResponsivePicture,
+  getResponsiveTmdbSources,
+} from '../../lib/image.js';
+import { getDisplayMovieTitle, getSeasonLabel } from '../../lib/movieTitle.js';
 
 function getImdbScore(movie) {
   const rawScore =
@@ -43,19 +49,25 @@ export function renderPosterCard(container, movie, rank = null, priority = false
   const card = document.createElement('div');
   card.className = 'movie-card';
   card.addEventListener('click', () => navigate(`/phim/${movie.slug}`));
+  const displayTitle = getDisplayMovieTitle(movie);
 
   // ── Poster image ──
   const img = document.createElement('img');
   img.className = 'movie-card__poster';
   const thumb = thumbUrl(movie.thumb_url);
-  img.src = toTmdbW185(thumb);
-  img.alt = movie.name;
+  const sources = getResponsiveTmdbSources(thumb, RESPONSIVE_IMAGE_VARIANTS.posterCard);
+  img.src = sources.mobileSrc;
+  img.alt = displayTitle;
   applyImagePolicy(img, { priority });
+
+  const picture = createResponsivePicture(img, sources);
 
   // Fallback on error: retry the upstream origin if the R2 copy is not there
   // yet, then fall back to the wide artwork.
   img.addEventListener('error', () => {
-    const upstream = upstreamFallback(img.src);
+    const failedSrc = img.currentSrc || img.src;
+    picture.querySelector('source')?.remove();
+    const upstream = upstreamFallback(failedSrc);
     if (upstream) {
       img.src = upstream;
       return;
@@ -66,7 +78,7 @@ export function renderPosterCard(container, movie, rank = null, priority = false
     }
   });
 
-  card.appendChild(img);
+  card.appendChild(picture);
 
   // ── Status/Quality Badge ──
   let badgeText = '';
@@ -100,13 +112,21 @@ export function renderPosterCard(container, movie, rank = null, priority = false
     card.appendChild(badge);
   }
 
+  const seasonLabel = getSeasonLabel(movie);
+  if (seasonLabel) {
+    const season = document.createElement('div');
+    season.className = 'movie-card__season';
+    season.textContent = seasonLabel;
+    card.appendChild(season);
+  }
+
   // ── Hover overlay ──
   const overlay = document.createElement('div');
   overlay.className = 'movie-card__overlay';
 
   const overlayName = document.createElement('span');
   overlayName.className = 'movie-card__title';
-  overlayName.textContent = movie.name;
+  overlayName.textContent = displayTitle;
   overlay.appendChild(overlayName);
 
   const overlayMeta = document.createElement('div');

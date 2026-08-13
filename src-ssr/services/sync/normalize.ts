@@ -1,6 +1,6 @@
-import type { KkphimDetailResponse } from './kkphimClient';
-import type { TmdbDetail } from './tmdbClient';
-import type { EpisodeRecord, NormalizedMovie, TaxonomyRef, TmdbType } from '../../types/movie';
+import type { KkphimDetailResponse, KkphimMovie } from './kkphimClient';
+import type { TmdbDetail, TmdbSeasonDetail } from './tmdbClient';
+import type { EpisodeRecord, NormalizedMovie, TaxonomyRef, TmdbRef, TmdbType } from '../../types/movie';
 
 const TMDB_IMG = 'https://image.tmdb.org/t/p';
 const BACKDROP_SIZE = 'w1280';
@@ -44,17 +44,21 @@ function mapEpisodes(kk: KkphimDetailResponse): EpisodeRecord[] {
 
 /** Field ownership follows CLAUDE.md's "Field ownership: OPhim vs TMDB"
  * table, ported to the KKPhim replacement source: TMDB overrides
- * name/origin_name/poster/thumb/vote/overview/year/trailer when present;
+ * name/origin_name/poster/vote/overview/year/trailer when present. A TV
+ * season thumbnail is KKPhim-owned when available because the upstream
+ * record distinguishes seasons even where TMDB reuses its artwork;
  * everything else (taxonomy, slug, episodes, badges) is KKPhim-owned. */
 export function normalizeMovie(
   kk: KkphimDetailResponse,
   tmdb: TmdbDetail | null,
-  recommendationTmdbIds: number[]
+  tmdbSeasonDetail: TmdbSeasonDetail | null,
+  recommendationTmdbIds: number[],
+  effectiveTmdbRef: TmdbRef | null = getUpstreamTmdbRef(kk.movie)
 ): NormalizedMovie {
   const m = kk.movie;
-  const tmdbId = m.tmdb?.id ? Number(m.tmdb.id) : null;
-  const tmdbType: TmdbType | null = m.tmdb?.type === 'tv' ? 'tv' : m.tmdb?.type === 'movie' ? 'movie' : null;
-  const tmdbSeason = tmdbType === 'tv' && m.tmdb?.season ? Number(m.tmdb.season) : null;
+  const tmdbId = effectiveTmdbRef?.tmdbId ?? null;
+  const tmdbType = effectiveTmdbRef?.tmdbType ?? null;
+  const tmdbSeason = effectiveTmdbRef?.tmdbSeason ?? null;
 
   const tmdbTitle = tmdb ? readableTitle(tmdb.title || tmdb.name) : '';
   const tmdbOriginal = tmdb ? readableTitle(tmdb.original_title || tmdb.original_name) : '';
@@ -64,7 +68,13 @@ export function normalizeMovie(
   ) ?? tmdb?.videos?.results?.find((v) => v.site === 'YouTube' && v.type === 'Trailer');
 
   const posterFromTmdb = tmdb?.backdrop_path ? `${TMDB_IMG}/${BACKDROP_SIZE}${tmdb.backdrop_path}` : '';
-  const thumbFromTmdb = tmdb?.poster_path ? `${TMDB_IMG}/${POSTER_SIZE}${tmdb.poster_path}` : '';
+  const seriesThumbFromTmdb = tmdb?.poster_path ? `${TMDB_IMG}/${POSTER_SIZE}${tmdb.poster_path}` : '';
+  const seasonThumbFromTmdb = tmdbSeason && tmdbSeasonDetail?.poster_path
+    ? `${TMDB_IMG}/${POSTER_SIZE}${tmdbSeasonDetail.poster_path}`
+    : '';
+  const thumbPath = tmdbSeason
+    ? first(m.thumb_url, seasonThumbFromTmdb, seriesThumbFromTmdb)
+    : first(seriesThumbFromTmdb, m.thumb_url);
 
   const posterPath = first(posterFromTmdb, m.poster_url ?? undefined);
   const usesTmdbPoster = posterPath === posterFromTmdb && posterFromTmdb !== '';
@@ -81,7 +91,7 @@ export function normalizeMovie(
     originalTitle: first(tmdbOriginal, m.origin_name),
     overview: first(tmdb?.overview, stripHtml(m.content)),
     posterPath,
-    thumbPath: thumbFromTmdb || null,
+    thumbPath: thumbPath || null,
     posterHost: usesTmdbPoster ? 'tmdb' : 'phimimg',
     releaseYear: tmdbDate ? Number(tmdbDate.slice(0, 4)) : m.year || null,
     runtime: m.time,
@@ -103,6 +113,9 @@ export function normalizeMovie(
       tmdbType && tmdbId
         ? recommendationTmdbIds.map((id) => ({ tmdbId: id, tmdbType: tmdbType as TmdbType }))
         : [],
+    tmdbOverrideKey: effectiveTmdbRef?.source === 'override'
+      ? `${effectiveTmdbRef.tmdbType}:${effectiveTmdbRef.tmdbId}:${effectiveTmdbRef.tmdbSeason ?? ''}`
+      : undefined,
     actors: m.actor ?? [],
     popularity: tmdb?.popularity ?? null,
   };
@@ -161,4 +174,14 @@ export function normalizeStubMovie(slug: string, tmdb: TmdbDetail, tmdbId: numbe
     actors: [], // no KKPhim record exists for a stub -- nothing to source cast from
     popularity: tmdb.popularity ?? null,
   };
+}
+
+export function getUpstreamTmdbRef(movie: KkphimMovie): TmdbRef | null {
+  const tmdbId = movie.tmdb?.id ? Number(movie.tmdb.id) : null;
+  const tmdbType: TmdbType | null = movie.tmdb?.type === 'tv' ? 'tv' : movie.tmdb?.type === 'movie' ? 'movie' : null;
+  const rawTmdbSeason = Number(movie.tmdb?.season);
+  const tmdbSeason = tmdbType === 'tv' && Number.isInteger(rawTmdbSeason) && rawTmdbSeason > 0
+    ? rawTmdbSeason
+    : null;
+  return tmdbId && tmdbType ? { tmdbId, tmdbType, tmdbSeason, source: 'upstream' } : null;
 }

@@ -55,6 +55,15 @@ export interface KkphimListItem {
   modified: { time: string };
 }
 
+export type KkphimRecentPageResult =
+  | { kind: 'success'; items: KkphimListItem[] }
+  | { kind: 'retryable_error'; reason: 'fetch_failed' | 'invalid_json' | 'invalid_shape' };
+
+export type KkphimTmdbLookupResult =
+  | { kind: 'found'; data: KkphimDetailResponse }
+  | { kind: 'not_found' }
+  | { kind: 'retryable_error'; status?: number };
+
 // Cron egress, not a user request -- a short timeout with no retry is the
 // right trade here. The previous architecture's 8s x 2-attempt timeout in
 // the request path produced a measured ~11.4% 504 rate
@@ -74,7 +83,11 @@ async function fetchWithTimeout(url: string, ms = 5000): Promise<Response | null
 }
 
 export class KkphimClient {
-  constructor(private readonly limiter: RateLimiter) {}
+  private readonly limiter: RateLimiter;
+
+  constructor(limiter: RateLimiter) {
+    this.limiter = limiter;
+  }
 
   async getDetail(slug: string): Promise<KkphimDetailResponse | null> {
     await this.limiter.wait();
@@ -89,22 +102,43 @@ export class KkphimClient {
    * getDetail). Used by the recommendation resolver (Phase 4) to check
    * whether a TMDB recommendation target exists on KKPhim at all, without
    * guessing via keyword search. */
-  async getByTmdbRef(type: 'movie' | 'tv', tmdbId: number): Promise<KkphimDetailResponse | null> {
+  async getByTmdbRef(type: 'movie' | 'tv', tmdbId: number): Promise<KkphimTmdbLookupResult> {
     await this.limiter.wait();
-    const res = await fetchWithTimeout(`${KKPHIM_BASE}/tmdb/${type}/${tmdbId}`);
-    if (!res) return null;
-    const data = await res.json<KkphimDetailResponse>().catch(() => null);
-    return data?.status && data.movie ? data : null;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 5000);
+    try {
+      const res = await fetch(`${KKPHIM_BASE}/tmdb/${type}/${tmdbId}`, { signal: ctrl.signal });
+      if (res.status === 404) return { kind: 'not_found' };
+      if (!res.ok) return { kind: 'retryable_error', status: res.status };
+      const data: unknown = await res.json().catch(() => null);
+      if (isConfirmedNotFound(data)) return { kind: 'not_found' };
+      if (!isDetailResponse(data)) return { kind: 'retryable_error', status: res.status };
+      return { kind: 'found', data };
+    } catch {
+      return { kind: 'retryable_error' };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /** Hero-only exact lookup. Unlike the older nullable method above, this
+   * preserves the difference between a confirmed absence and an upstream
+   * failure so a transient KKPhim outage cannot replace the last-good Hero
+   * snapshot with a partial list. */
+  async getMovieByTmdbId(tmdbId: number): Promise<KkphimTmdbLookupResult> {
+    return this.getByTmdbRef('movie', tmdbId);
   }
 
   /** One page of the "recently updated" feed, used by the incremental sync
    * cursor (plan §2.1). */
-  async getRecentPage(page: number): Promise<KkphimListItem[]> {
+  async getRecentPage(page: number): Promise<KkphimRecentPageResult> {
     await this.limiter.wait();
     const res = await fetchWithTimeout(`${KKPHIM_BASE}/danh-sach/phim-moi-cap-nhat?page=${page}`);
-    if (!res) return [];
-    const data = await res.json<{ items?: KkphimListItem[] }>().catch(() => null);
-    return data?.items ?? [];
+    if (!res) return { kind: 'retryable_error', reason: 'fetch_failed' };
+    const data = await res.json<unknown>().catch(() => null);
+    if (data === null) return { kind: 'retryable_error', reason: 'invalid_json' };
+    if (!isRecentPageResponse(data)) return { kind: 'retryable_error', reason: 'invalid_shape' };
+    return { kind: 'success', items: data.items };
   }
 
   /** One page of a taxonomy listing, used by backfill (plan Phase 7).
@@ -132,4 +166,34 @@ export class KkphimClient {
       totalPages: data.data?.params?.pagination?.totalPages ?? null,
     };
   }
+}
+
+function isConfirmedNotFound(value: unknown): boolean {
+  return typeof value === 'object' && value !== null && (value as Record<string, unknown>).status === false;
+}
+
+function isRecentPageResponse(value: unknown): value is { status: true; items: KkphimListItem[] } {
+  if (typeof value !== 'object' || value === null) return false;
+  const response = value as Record<string, unknown>;
+  return response.status === true
+    && Array.isArray(response.items)
+    && response.items.every(isRecentListItem);
+}
+
+function isRecentListItem(value: unknown): value is KkphimListItem {
+  if (typeof value !== 'object' || value === null) return false;
+  const item = value as Record<string, unknown>;
+  const modified = item.modified;
+  return typeof item.slug === 'string'
+    && item.slug.length > 0
+    && typeof modified === 'object'
+    && modified !== null
+    && typeof (modified as Record<string, unknown>).time === 'string'
+    && !Number.isNaN(Date.parse((modified as Record<string, unknown>).time as string));
+}
+
+function isDetailResponse(value: unknown): value is KkphimDetailResponse {
+  if (typeof value !== 'object' || value === null) return false;
+  const response = value as Record<string, unknown>;
+  return response.status === true && typeof response.movie === 'object' && response.movie !== null && Array.isArray(response.episodes);
 }

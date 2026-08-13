@@ -6,10 +6,11 @@ import { RecommendationRepository } from '../../repositories/recommendationRepos
 import { TaxonomyRepository } from '../../repositories/taxonomyRepository';
 import { SearchRepository } from '../../repositories/searchRepository';
 import { KkphimClient } from './kkphimClient';
-import { TmdbClient } from './tmdbClient';
-import { normalizeMovie } from './normalize';
+import { TmdbClient, type TmdbRecommendationResult } from './tmdbClient';
+import { getUpstreamTmdbRef, normalizeMovie } from './normalize';
 import { hashMovie } from './hash';
 
+import { TmdbOverrideRepository } from '../../repositories/tmdbOverrideRepository';
 const TMDB_RECOMMENDATION_CANDIDATES = 15;
 
 export interface SyncOneResult {
@@ -36,24 +37,47 @@ export async function syncOneMovie(
     recommendation: RecommendationRepository;
     taxonomy: TaxonomyRepository;
     search: SearchRepository;
-  }
+    tmdbOverride: TmdbOverrideRepository;
+  },
+  reconciled = false
 ): Promise<SyncOneResult> {
   try {
     const detail = await clients.kkphim.getDetail(slug);
     if (!detail) return { slug, outcome: 'error', rowsWritten: 0 };
+    if (detail.movie.slug !== slug) {
+      // A feed entry can briefly retain an old alias while /phim/{slug}
+      // already answers with the canonical KKPhim slug. Never write that
+      // payload under the requested alias. Re-fetch once under the canonical
+      // identity and let the normal idempotent pipeline write that row; a
+      // second mismatch is treated as an upstream contract failure.
+      const canonicalSlug = detail.movie.slug;
+      if (reconciled || !/^[a-z0-9-]{1,120}$/.test(canonicalSlug)) {
+        return { slug, outcome: 'error', rowsWritten: 0 };
+      }
+      return syncOneMovie(env, canonicalSlug, clients, repos, true);
+    }
 
-    const tmdbId = detail.movie.tmdb?.id ? Number(detail.movie.tmdb.id) : null;
-    const tmdbType = detail.movie.tmdb?.type === 'tv' ? 'tv' : detail.movie.tmdb?.type === 'movie' ? 'movie' : null;
+    const tmdbRef = (await repos.tmdbOverride.getBySlug(slug)) ?? getUpstreamTmdbRef(detail.movie);
+    const tmdbId = tmdbRef?.tmdbId ?? null;
+    const tmdbType = tmdbRef?.tmdbType ?? null;
+    const tmdbSeason = tmdbRef?.tmdbSeason ?? null;
 
-    const [tmdbDetail, recIds] =
+    const [tmdbDetail, tmdbSeasonDetail, recommendation] =
       tmdbId && tmdbType
         ? await Promise.all([
             clients.tmdb.getDetail(tmdbType, tmdbId),
+            tmdbSeason ? clients.tmdb.getSeasonDetail(tmdbId, tmdbSeason) : null,
             clients.tmdb.getRecommendationIds(tmdbType, tmdbId, TMDB_RECOMMENDATION_CANDIDATES),
           ])
-        : [null, []];
+        : [null, null, { kind: 'success', ids: [] } as TmdbRecommendationResult];
 
-    const movie = normalizeMovie(detail, tmdbDetail, recIds);
+    // Retryable failures keep the last-good refs: they are not valid empty
+    // results and must not remove an already-populated recommendation rail.
+    const recIds = recommendation.kind === 'success'
+      ? recommendation.ids
+      : (await repos.recommendation.getTargetsForSlug(slug)).map((target) => target.targetTmdbId);
+
+    const movie = normalizeMovie(detail, tmdbDetail, tmdbSeasonDetail, recIds, tmdbRef);
     const hash = hashMovie(movie);
 
     const existingHash = (await repos.movie.getHashesBySlugs([slug])).get(slug);
@@ -61,15 +85,21 @@ export async function syncOneMovie(
 
     const written = await repos.movie.upsertMany([{ movie, hash }]);
     await repos.episode.replaceForSlug(slug, movie.episodes);
-    await repos.recommendation.replaceTargetsForSlug(
-      slug,
-      movie.recommendationTargets.map((t, i) => ({ targetTmdbId: t.tmdbId, targetType: t.tmdbType, sortOrder: i }))
-    );
+    if (recommendation.kind === 'success') {
+      await repos.recommendation.replaceTargetsForSlug(
+        slug,
+        movie.recommendationTargets.map((t, i) => ({ targetTmdbId: t.tmdbId, targetType: t.tmdbType, sortOrder: i }))
+      );
+    }
     await repos.taxonomy.syncMovieTaxonomy(slug, movie.genres, movie.countries);
     await repos.search.indexMovie(slug, movie.title, movie.originalTitle);
 
     const rowsWritten =
-      written + movie.episodes.length + movie.recommendationTargets.length + movie.genres.length * 2 + movie.countries.length * 2;
+      written
+      + movie.episodes.length
+      + (recommendation.kind === 'success' ? movie.recommendationTargets.length : 0)
+      + movie.genres.length * 2
+      + movie.countries.length * 2;
 
     // Purges detail + player (both tagged `movie:<slug>`, Phase 5). List/
     // genre/country pages that include this title are NOT purged here --

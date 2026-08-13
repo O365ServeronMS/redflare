@@ -40,6 +40,15 @@ Nguồn: [main.js:134-206](../src/main.js#L134) `renderHomePage`.
   có `poster_url`** không rỗng để LCP preload có tác dụng.
 - Hero tối đa 20 slide ([HeroSlider.js:14](../src/modules/HeroSlider/HeroSlider.js#L14)
   `MAX_SLIDES = 20`) — server trả nhiều hơn cũng không sao, client tự cắt.
+- Sau khi rollout Hero hoàn tất, nguồn của `heroMovies` là bảng `hero_snapshot`, không phải
+  `movie.popularity`. Snapshot giữ nguyên `rank` gốc trong 20 kết quả đầu của TMDB
+  `/trending/movie/week`, chỉ chứa phim `movie` + `single` + `has_stream=1` có bản KKPhim
+  và backdrop hợp lệ. Rank có thể có khoảng trống, số slide có thể từ 0 đến 20 và không được
+  bù bằng phim ngoài top 20. `tmdb_id` là duy nhất trong snapshot; JSON response vẫn là
+  **mảng trần** gồm các legacy item với shape không đổi.
+- Snapshot và ba key `sync_state` (`hero:last_success_at`, `hero:last_attempt_at`,
+  `hero:last_result`) được replace trong cùng một D1 `batch()`. Cloudflare xác nhận batched
+  statements là [SQL transaction rollback toàn bộ sequence khi một statement lỗi](https://developers.cloudflare.com/d1/worker-api/d1-database/#batch).
 - `getScore()`/`getImdbScore()` đọc `movie.imdb.*` nhưng **không được gọi ở bất kỳ đâu**
   trong luồng render thật (chỉ định nghĩa, dead code) — field `imdb` không ảnh hưởng hiển thị,
   giữ `{}` là đủ.
@@ -154,16 +163,25 @@ fallback `data.item`; `episodes` đọc `item.episodes || data.episodes ||
 data.data?.episodes` — cứ trả đúng shape trên là khớp nhánh đầu tiên, không cần lo các
 nhánh fallback.
 
-## 5. `GET /api/search?keyword=&page=`
+## 5. `POST /api/search`
 
-Nguồn: [ophim.js:100-108](../src/api/ophim.js#L100),
-[SearchOverlay.js:227-256](../src/modules/SearchOverlay/SearchOverlay.js#L227).
+Nguồn: [ophim.js](../src/api/ophim.js),
+[SearchOverlay.js](../src/modules/SearchOverlay/SearchOverlay.js).
 
-Cùng shape §2b. SearchOverlay chỉ gọi **không truyền `page`** (mặc định 1) — debounce
-400ms, huỷ request cũ bằng `AbortController` khi gõ tiếp. Không có logic phân trang trong
-overlay — trang 2 trở đi (nếu FE nào khác gọi) trả rỗng là chấp nhận được, không phải lỗi.
-100% client-side: lịch sử tìm kiếm (`localStorage`), debounce, empty-state — **không cần
-thay đổi gì phía FE**.
+Body là `application/x-www-form-urlencoded`:
+
+- `keyword`: từ khoá tìm kiếm.
+- `page`: mặc định 1; overlay không có phân trang.
+- `cf-turnstile-response`: token Turnstile action `search`, bắt buộc và single-use.
+
+Worker gọi Siteverify trước khi chạy FTS5, yêu cầu `success === true`, action `search`
+và hostname nằm trong `TURNSTILE_HOSTNAMES`. Thiếu/sai/hết hạn/replay token trả
+`403 forbidden`; response luôn `private, no-store`. Khi hợp lệ, response giữ nguyên
+shape §2b. SearchOverlay debounce 400ms, huỷ request cũ bằng `AbortController`, rồi
+chạy Invisible Turnstile theo `execution: "execute"` chỉ khi debounce hoàn tất. Widget
+không chiếm layout; nếu keyword thay đổi trong lúc challenge/request đang chạy, chỉ
+keyword mới nhất được giữ lại. Sau mỗi attempt, widget reset để request kế tiếp nhận
+token single-use mới.
 
 ## 6. `GET /api/recommendation/:mediaType/:tmdbId` (+ alias `/api/related/:mediaType/:tmdbId`)
 
