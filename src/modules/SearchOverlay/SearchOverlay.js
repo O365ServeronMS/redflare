@@ -10,31 +10,6 @@ import { renderPosterCard } from '../PosterCard/PosterCard.js';
 const RECENT_SEARCHES_KEY = 'bluesia-recent-searches';
 const MAX_RECENT = 8; // Increased slightly for pills layout
 const DEBOUNCE_MS = 400;
-const TURNSTILE_SITEKEY = '0x4AAAAAAEMrWp9ESv4_-T5g';
-const TURNSTILE_ACTION = 'search';
-const TURNSTILE_SCRIPT_URL = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
-
-let turnstileLoadPromise = null;
-
-function loadTurnstile() {
-  if (window.turnstile) return Promise.resolve(window.turnstile);
-  if (turnstileLoadPromise) return turnstileLoadPromise;
-
-  turnstileLoadPromise = new Promise((resolve, reject) => {
-    const script = document.createElement('script');
-    script.src = TURNSTILE_SCRIPT_URL;
-    script.async = true;
-    script.defer = true;
-    script.addEventListener('load', () => {
-      if (window.turnstile) resolve(window.turnstile);
-      else reject(new Error('Turnstile API unavailable'));
-    }, { once: true });
-    script.addEventListener('error', () => reject(new Error('Turnstile API failed to load')), { once: true });
-    document.head.appendChild(script);
-  });
-
-  return turnstileLoadPromise;
-}
 
 // ---------------------------------------------------------------------------
 // Recent searches helpers
@@ -156,30 +131,35 @@ export function renderSearchOverlay(container) {
     <p>Không tìm thấy kết quả nào</p>
   `;
 
+  // "Load more" — /api/search paginates, so results are no longer capped
+  // at the first page.
+  const moreWrapper = document.createElement('div');
+  moreWrapper.className = 'search-overlay__more';
+  moreWrapper.style.display = 'none';
+  const moreBtn = document.createElement('button');
+  moreBtn.type = 'button';
+  moreBtn.className = 'search-overlay__more-btn';
+  moreBtn.textContent = 'Xem thêm kết quả';
+  moreWrapper.appendChild(moreBtn);
+
   content.appendChild(recentSection);
   content.appendChild(resultsGrid);
+  content.appendChild(moreWrapper);
   content.appendChild(emptyState);
 
-  const turnstileContainer = document.createElement('div');
-  turnstileContainer.className = 'search-overlay__turnstile';
-
-  const verificationError = document.createElement('p');
-  verificationError.className = 'search-overlay__verification-error';
-  verificationError.setAttribute('aria-live', 'polite');
-  verificationError.hidden = true;
-
   overlay.appendChild(header);
-  overlay.appendChild(turnstileContainer);
-  overlay.appendChild(verificationError);
   overlay.appendChild(content);
   container.appendChild(overlay);
 
   // ---- Internal state ----
   let debounceTimer = null;
   let abortController = null;
-  let widgetId = null;
-  let challengePending = false;
-  let pendingKeyword = '';
+  // Paging state for the active query. `loadedKeyword` is what the
+  // currently-rendered results belong to, so a "load more" click can never
+  // append page N of an older query to a newer one's grid.
+  let loadedKeyword = '';
+  let loadedPage = 0;
+  let totalPages = 1;
 
   // ---- Helpers ----
 
@@ -192,21 +172,32 @@ export function renderSearchOverlay(container) {
   function close() {
     overlay.classList.remove('search-overlay--open');
     input.value = '';
-    pendingKeyword = '';
-    setVerificationError('');
     clearResults();
     if (debounceTimer) {
       clearTimeout(debounceTimer);
       debounceTimer = null;
     }
     if (abortController) abortController.abort();
-    resetTurnstile();
   }
 
   function clearResults() {
     resultsGrid.innerHTML = '';
     emptyState.style.display = 'none';
     recentSection.style.display = 'none';
+    moreWrapper.style.display = 'none';
+    loadedKeyword = '';
+    loadedPage = 0;
+    totalPages = 1;
+  }
+
+  function appendResults(items, startIndex) {
+    items.forEach((movie, index) => {
+      const cardWrapper = document.createElement('div');
+      cardWrapper.className = 'search-overlay__result-item fade-up';
+      cardWrapper.style.animationDelay = `${Math.min((startIndex + index) * 0.05, 0.5)}s`;
+      renderPosterCard(cardWrapper, movie);
+      resultsGrid.appendChild(cardWrapper);
+    });
   }
 
   function showRecent() {
@@ -277,54 +268,18 @@ export function renderSearchOverlay(container) {
     resultsGrid.appendChild(createSkeletonCards(10));
   }
 
-  function setVerificationError(message) {
-    verificationError.textContent = message;
-    verificationError.hidden = !message;
-  }
-
-  function resetTurnstile() {
-    challengePending = false;
-    if (widgetId !== null && window.turnstile) {
-      window.turnstile.reset(widgetId);
-    }
-  }
-
-  function executePendingSearch() {
-    if (
-      !pendingKeyword
-      || widgetId === null
-      || challengePending
-      || abortController
-      || !overlay.classList.contains('search-overlay--open')
-    ) {
-      return;
-    }
-
-    challengePending = true;
-    setVerificationError('');
-    try {
-      window.turnstile.execute(widgetId);
-    } catch {
-      challengePending = false;
-      setVerificationError('Không thể xác minh. Vui lòng thử lại.');
-    }
-  }
-
   function queueSearch(keyword) {
     const normalized = keyword?.trim() ?? '';
     if (!normalized) {
-      pendingKeyword = '';
       showRecent();
       return;
     }
 
-    pendingKeyword = normalized;
-    executePendingSearch();
+    void performSearch(normalized);
   }
 
-  async function performSearch(keyword, token) {
-    // Cancel any in-flight request. Its token may already have been redeemed,
-    // so every completed attempt resets the widget before another search.
+  async function performSearch(keyword) {
+    // Cancel any in-flight request before starting another.
     if (abortController) abortController.abort();
     const controller = new AbortController();
     abortController = controller;
@@ -332,13 +287,14 @@ export function renderSearchOverlay(container) {
     showSkeletons();
 
     try {
-      const { items } = await searchMovies(keyword, token, { signal: controller.signal });
+      const { items, pagination } = await searchMovies(keyword, { signal: controller.signal });
 
       // Guard against stale results (user may have typed something else)
       if (input.value.trim() !== keyword) return;
 
       resultsGrid.innerHTML = '';
       recentSection.style.display = 'none';
+      moreWrapper.style.display = 'none';
 
       if (!items || items.length === 0) {
         emptyState.style.display = 'flex';
@@ -346,13 +302,12 @@ export function renderSearchOverlay(container) {
       }
 
       emptyState.style.display = 'none';
-      items.forEach((movie, index) => {
-        const cardWrapper = document.createElement('div');
-        cardWrapper.className = 'search-overlay__result-item fade-up';
-        cardWrapper.style.animationDelay = `${Math.min(index * 0.05, 0.5)}s`;
-        renderPosterCard(cardWrapper, movie);
-        resultsGrid.appendChild(cardWrapper);
-      });
+      appendResults(items, 0);
+
+      loadedKeyword = keyword;
+      loadedPage = 1;
+      totalPages = pagination?.totalPages ?? 1;
+      if (totalPages > loadedPage) moreWrapper.style.display = 'flex';
 
       saveRecentSearch(keyword);
     } catch (err) {
@@ -362,54 +317,34 @@ export function renderSearchOverlay(container) {
       emptyState.style.display = 'flex';
     } finally {
       if (abortController === controller) abortController = null;
-      resetTurnstile();
-      if (pendingKeyword && overlay.classList.contains('search-overlay--open')) {
-        queueMicrotask(executePendingSearch);
-      }
     }
   }
 
-  loadTurnstile()
-    .then((turnstile) => {
-      if (!overlay.isConnected || widgetId !== null) return;
-      widgetId = turnstile.render(turnstileContainer, {
-        sitekey: TURNSTILE_SITEKEY,
-        action: TURNSTILE_ACTION,
-        theme: 'dark',
-        execution: 'execute',
-        callback(token) {
-          challengePending = false;
-          setVerificationError('');
-          const keyword = pendingKeyword;
-          pendingKeyword = '';
-          if (!keyword || !overlay.classList.contains('search-overlay--open')) {
-            resetTurnstile();
-            return;
-          }
-          void performSearch(keyword, token);
-        },
-        'expired-callback'() {
-          resetTurnstile();
-          if (pendingKeyword) queueMicrotask(executePendingSearch);
-        },
-        'error-callback'() {
-          resetTurnstile();
-          setVerificationError('Không thể xác minh. Vui lòng thử lại.');
-        },
-        'timeout-callback'() {
-          resetTurnstile();
-          setVerificationError('Xác minh đã hết thời gian. Vui lòng thử lại.');
-        },
-        'unsupported-callback'() {
-          resetTurnstile();
-          setVerificationError('Trình duyệt này không hỗ trợ xác minh bảo mật.');
-        },
-      });
-      executePendingSearch();
-    })
-    .catch(() => {
-      setVerificationError('Không thể tải xác minh bảo mật. Vui lòng tải lại trang.');
-    });
+  async function loadMore() {
+    if (!loadedKeyword || loadedPage >= totalPages) return;
+    const keyword = loadedKeyword;
+    const nextPage = loadedPage + 1;
+    const startIndex = resultsGrid.children.length;
+
+    moreBtn.disabled = true;
+    moreBtn.textContent = 'Đang tải…';
+    try {
+      // Deliberately not sharing `abortController` with performSearch: that
+      // one is aborted on every keystroke, which would cancel this too.
+      const { items } = await searchMovies(keyword, { page: nextPage });
+      // A new query may have replaced these results while this was in flight.
+      if (loadedKeyword !== keyword) return;
+
+      appendResults(items ?? [], startIndex);
+      loadedPage = nextPage;
+      if (loadedPage >= totalPages) moreWrapper.style.display = 'none';
+    } catch {
+      // Leave the button in place so the user can retry.
+    } finally {
+      moreBtn.disabled = false;
+      moreBtn.textContent = 'Xem thêm kết quả';
+    }
+  }
 
   // ---- Event handlers ----
 
@@ -428,9 +363,6 @@ export function renderSearchOverlay(container) {
       clearTimeout(debounceTimer);
       debounceTimer = null;
     }
-    pendingKeyword = '';
-    setVerificationError('');
-    if (challengePending) resetTurnstile();
     if (abortController) abortController.abort();
     const keyword = input.value;
 
@@ -457,6 +389,7 @@ export function renderSearchOverlay(container) {
   window.addEventListener('route-changed', handleRouteChange);
   closeBtn.addEventListener('click', close);
   input.addEventListener('input', handleInput);
+  moreBtn.addEventListener('click', loadMore);
 
   // ---- Cleanup ----
   return function cleanup() {
@@ -465,9 +398,9 @@ export function renderSearchOverlay(container) {
     window.removeEventListener('route-changed', handleRouteChange);
     closeBtn.removeEventListener('click', close);
     input.removeEventListener('input', handleInput);
+    moreBtn.removeEventListener('click', loadMore);
     if (debounceTimer) clearTimeout(debounceTimer);
     if (abortController) abortController.abort();
-    if (widgetId !== null && window.turnstile) window.turnstile.remove(widgetId);
     overlay.remove();
   };
 }

@@ -1,13 +1,11 @@
 import { Hono } from 'hono';
-import type { Env } from './types/env';
+import { HTTPException } from 'hono/http-exception';
 import { apiRoute } from './api/routes';
 import { sitemapRoute } from './routes/sitemap';
 import { syncRoute } from './routes/sync';
 import { securityHeaders } from './middleware/securityHeaders';
 import { requestSampler } from './middleware/requestSampler';
-import { runIncrementalSync, runBackfillTick, runRecommendationResolveTick } from './services/sync/orchestrator';
-import { runRecommendationRefreshTick } from './services/sync/recommendationRefresh';
-import { refreshHeroSnapshot } from './services/sync/heroSnapshot';
+import { dispatchScheduledWorkflows } from './services/sync/dispatch';
 
 // Re-exported so wrangler's [[workflows]] class_name bindings
 // (wrangler.toml) can resolve them -- Workflows must be exported from the
@@ -31,6 +29,25 @@ const SPA_DOCUMENT_PATHS = [
 
 app.use('*', securityHeaders);
 app.use('*', requestSampler);
+
+// Explicit error boundary (no ctx.passThroughOnException -- this project has
+// no "origin" to fall back to anyway) so an unhandled exception anywhere in
+// a route gets a structured log line instead of only Hono's default plain-
+// text 500. HTTPException (thrown deliberately by a route, e.g. Hono's own
+// validators) is passed through as its own response/status; anything else
+// is an unexpected bug and always logged + reported as a generic 500 so
+// internal error text never reaches a client.
+app.onError((err, c) => {
+  if (err instanceof HTTPException) return err.getResponse();
+  console.error(JSON.stringify({
+    message: 'unhandled error',
+    error: err instanceof Error ? err.message : String(err),
+    stack: err instanceof Error ? err.stack : undefined,
+    method: c.req.method,
+    path: c.req.path,
+  }));
+  return c.text('Internal server error', 500);
+});
 
 // Only routes listed in wrangler.toml assets.run_worker_first reach this
 // Worker. Static files still bypass it; browser document requests pass
@@ -56,46 +73,18 @@ app.notFound(async (c) => {
   });
 });
 
+// scheduled() is back, but nothing like the pre-Phase-5 version that ran
+// five jobs' worth of work inline in one Cron Trigger invocation (and blew
+// the Free-plan CPU/subrequest budgets doing it). This handler ONLY calls
+// Workflow.create() a few times -- all the heavy lifting still happens
+// inside the [[workflows]] in wrangler.toml, each step with its own fresh
+// CPU/subrequest budget. It exists because those Workflows' own
+// `schedules` silently stopped firing when the account left Workers Paid
+// (2026-09-07); a classic [triggers] cron works on Free, so it's the
+// single trigger now. See src-ssr/services/sync/dispatch.ts.
 export default {
   fetch: app.fetch,
-
-  // LEGACY PATH (docs/plan-free-plan-migration.md Phase 4/5): */15, four
-  // jobs sharing one Cron Trigger wall-time budget -- incremental sync ->
-  // Hero snapshot refresh (30-minute success gate, so it normally skips) ->
-  // recommendation resolve (~3 min budget) -> backfill (~10 min budget,
-  // resumes from its own D1 cursor next tick; inert by default now that
-  // env.BACKFILL_ENABLED defaults to "false", services/sync/orchestrator.ts
-  // runBackfillTick). docs/state-free-plan-migration.md Phase 0 measured
-  // this shape -- five jobs, no per-job invocation boundary -- exceeding
-  // the Free-plan 50-external-subrequest cap on two of the jobs
-  // individually. Running in parallel, on purpose, with the
-  // [[workflows]] schedules in wrangler.toml during the migration soak
-  // period; remove this handler and the [triggers] cron once those have
-  // been observed stable for a few days (plan Phase 5).
-  async scheduled(_event: ScheduledEvent, env: Env, ctx: ExecutionContext) {
-    ctx.waitUntil(
-      (async () => {
-        try {
-          const incremental = await runIncrementalSync(env);
-          console.info('incremental_sync', incremental);
-        } catch (error) {
-          console.error('incremental_sync_failed', {
-            message: error instanceof Error ? error.message : String(error),
-          });
-        }
-        try {
-          const hero = await refreshHeroSnapshot(env);
-          console.info('hero_snapshot_refresh', hero);
-        } catch (error) {
-          // Do not let an unexpected Hero failure starve later cron jobs.
-          console.error('hero_snapshot_refresh_failed', error);
-        }
-        const recommendation = await runRecommendationResolveTick(env);
-        console.info('recommendation_resolve', recommendation);
-        const recommendationRefresh = await runRecommendationRefreshTick(env);
-        console.info('recommendation_refresh', recommendationRefresh);
-        await runBackfillTick(env);
-      })()
-    );
+  scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): void {
+    ctx.waitUntil(dispatchScheduledWorkflows(env, controller.scheduledTime));
   },
 };

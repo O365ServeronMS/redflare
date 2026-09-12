@@ -17,7 +17,7 @@ async function setup() {
   });
   instances.push(mf);
   const db = await mf.getD1Database('DB');
-  for (const name of ['0005_ssr_schema.sql', '0008_recommendation_resolve.sql', '0009_actor_popularity.sql', '0010_hero_snapshot.sql']) {
+  for (const name of ['0005_ssr_schema.sql', '0008_recommendation_resolve.sql', '0009_actor_popularity.sql', '0010_hero_snapshot.sql', '0014_upstream_modified.sql']) {
     const sql = await readFile(new URL(`../migrations/${name}`, import.meta.url), 'utf8');
     const statements = sql
       .replaceAll(/--.*$/gm, '')
@@ -49,7 +49,7 @@ test('home-data reads Hero and Trending only from the weekly ranked snapshot', a
   await hero.replaceSnapshot([{ rank: 8, tmdbId: 101, slug: 'ranked-weekly-movie' }], {
     lastSuccessAt: 1_800_000_000,
     lastAttemptAt: 1_800_000_000,
-    result: { tmdbCount: 20, matchedCount: 1, notFoundCount: 19, failedCount: 0 },
+    result: { tmdbCount: 20, matchedCount: 1, notFoundCount: 19, failedCount: 0, budgetSkipped: 0 },
   });
 
   const homeData = await buildHomeData(db);
@@ -59,7 +59,7 @@ test('home-data reads Hero and Trending only from the weekly ranked snapshot', a
   await hero.replaceSnapshot([], {
     lastSuccessAt: 1_800_001_800,
     lastAttemptAt: 1_800_001_800,
-    result: { tmdbCount: 20, matchedCount: 0, notFoundCount: 20, failedCount: 0 },
+    result: { tmdbCount: 20, matchedCount: 0, notFoundCount: 20, failedCount: 0, budgetSkipped: 0 },
   });
   const emptyHomeData = await buildHomeData(db);
   assert.deepEqual(emptyHomeData.heroMovies, []);
@@ -78,7 +78,7 @@ test('home-data caps Trending at 12 while preserving TMDB weekly order', async (
   await hero.replaceSnapshot(rows, {
     lastSuccessAt: 1_800_000_000,
     lastAttemptAt: 1_800_000_000,
-    result: { tmdbCount: 20, matchedCount: 13, notFoundCount: 7, failedCount: 0 },
+    result: { tmdbCount: 20, matchedCount: 13, notFoundCount: 7, failedCount: 0, budgetSkipped: 0 },
   });
 
   const homeData = await buildHomeData(db);
@@ -95,7 +95,7 @@ test('Hero ops routes remain CRON_KEY-gated and status exposes only refresh meta
   await hero.replaceSnapshot([], {
     lastSuccessAt: now,
     lastAttemptAt: now,
-    result: { tmdbCount: 20, matchedCount: 0, notFoundCount: 20, failedCount: 0 },
+    result: { tmdbCount: 20, matchedCount: 0, notFoundCount: 20, failedCount: 0, budgetSkipped: 0 },
   });
   const env = { DB: db, CRON_KEY: 'test-cron-key', BACKFILL_MODE: 'burst', MAX_STUBS: '0' };
 

@@ -8,9 +8,9 @@ export interface Page<T> {
 }
 
 // Columns bound per row in the upsert below. At D1's 100-param cap that's
-// still 3 rows/statement (29 cols x 3 = 87, x4 would be 116 -- over) -- see
+// still 3 rows/statement (30 cols x 3 = 90, x4 would be 120 -- over) -- see
 // db/chunk.ts. Re-check this arithmetic before adding another column.
-const MOVIE_COLUMNS = 29;
+const MOVIE_COLUMNS = 30;
 
 function toRow(m: NormalizedMovie, hash: string, now: number) {
   return [
@@ -43,6 +43,10 @@ function toRow(m: NormalizedMovie, hash: string, now: number) {
     now,
     JSON.stringify(m.actors),
     m.popularity,
+    // Never bind NULL: upstream_modified is now the sole rail sort key (no
+    // COALESCE fallback), so a NULL here would sink the row to the bottom
+    // of every rail. `now` matches what last_synced gets on this same row.
+    m.modifiedAt ?? now,
   ] as const;
 }
 
@@ -52,7 +56,7 @@ INSERT INTO movie (
   poster_path, thumb_path, poster_host, release_year, runtime, vote_average,
   vote_count, status, episode_current, quality, lang, type, genres_json,
   countries_json, has_stream, stream_count, youtube_trailer_key, tier,
-  source_hash, last_synced, actor_json, popularity
+  source_hash, last_synced, actor_json, popularity, upstream_modified
 ) VALUES ${'(' + Array(MOVIE_COLUMNS).fill('?').join(',') + ')'}
 ON CONFLICT(slug) DO UPDATE SET
   tmdb_id = excluded.tmdb_id,
@@ -82,7 +86,8 @@ ON CONFLICT(slug) DO UPDATE SET
   source_hash = excluded.source_hash,
   last_synced = excluded.last_synced,
   actor_json = excluded.actor_json,
-  popularity = excluded.popularity
+  popularity = excluded.popularity,
+  upstream_modified = excluded.upstream_modified
 `;
 
 export class MovieRepository {
@@ -111,21 +116,30 @@ export class MovieRepository {
   }
 
   /** Phase 4's cheapest resolve step -- check the local catalog before
-   * ever calling KKPhim's /tmdb/ lookup. Uses idx_movie_tmdb
-   * (migrations/0005_ssr_schema.sql), the same index that exists
-   * specifically because tmdb_id isn't unique (ADR-0002 Finding 1). */
+   * ever calling KKPhim's /tmdb/ lookup. Two index-driven searches UNION
+   * ALL'd rather than one `OR` across a LEFT JOIN: the OR form could use no
+   * index for either side and SCANned `movie` in full (~30,800 rows
+   * read/call, ~175M over 7 days -- Q1 in
+   * docs/plan-incremental-sync-stall.md). The first branch uses idx_movie_tmdb
+   * (migrations/0005_ssr_schema.sql, exists because tmdb_id isn't unique --
+   * ADR-0002 Finding 1); the second joins tmdb_override -> movie by the
+   * slug PK. UNION ALL can return the same row twice when a title matches
+   * both branches, but LIMIT 1 after the ORDER BY makes that harmless.
+   * EXPLAIN QUERY PLAN on production: `SEARCH m USING INDEX idx_movie_tmdb`. */
   async getCanonicalTargetByTmdbRef(tmdbType: 'movie' | 'tv', tmdbId: number): Promise<MovieRow | null> {
     return this.db
       .prepare(
-        `SELECT m.* FROM movie m
-         LEFT JOIN tmdb_override o ON o.slug = m.slug
-         WHERE (m.tmdb_type = ? AND m.tmdb_id = ?)
-            OR (o.tmdb_type = ? AND o.tmdb_id = ?)
+        `SELECT * FROM (
+           SELECT m.* FROM movie m WHERE m.tmdb_type = ? AND m.tmdb_id = ?
+           UNION ALL
+           SELECT m.* FROM tmdb_override o JOIN movie m ON m.slug = o.slug
+            WHERE o.tmdb_type = ? AND o.tmdb_id = ?
+         )
          ORDER BY CASE tier WHEN 'catalog' THEN 0 ELSE 1 END,
                   CASE WHEN has_stream = 1 THEN 0 ELSE 1 END,
-                  CASE WHEN m.tmdb_season = 1 THEN 0 ELSE 1 END,
-                  CASE WHEN m.tmdb_season IS NULL THEN 1 ELSE 0 END,
-                  m.tmdb_season ASC, m.slug ASC
+                  CASE WHEN tmdb_season = 1 THEN 0 ELSE 1 END,
+                  CASE WHEN tmdb_season IS NULL THEN 1 ELSE 0 END,
+                  tmdb_season ASC, slug ASC
          LIMIT 1`
       )
       .bind(tmdbType, tmdbId, tmdbType, tmdbId)
@@ -182,6 +196,40 @@ export class MovieRepository {
     return out;
   }
 
+  /** source_hash + upstream_modified for a set of slugs. Same PK-driven
+   * `slug IN (...)` shape as getHashesBySlugs, chunked at the param cap.
+   * The clock-free feed scan (docs/plan-incremental-sync-stall.md Phase 2)
+   * calls this per feed page: a page is "fully known" -- and stops the scan
+   * -- once every item already sits in D1 with a source_hash AND an
+   * upstream_modified equal to the feed's own modified.time. Equality is
+   * the only safe test because KKPhim labels that timestamp +07 as Z (F3),
+   * so no before/after comparison against it is reliable. */
+  async getSyncMarkersBySlugs(
+    slugs: readonly string[]
+  ): Promise<Map<string, { sourceHash: string; upstreamModified: number | null }>> {
+    if (slugs.length === 0) return new Map();
+    const out = new Map<string, { sourceHash: string; upstreamModified: number | null }>();
+    for (const chunk of chunkByParams(slugs, 1)) {
+      const placeholders = chunk.map(() => '?').join(',');
+      const res = await this.db
+        .prepare(`SELECT slug, source_hash, upstream_modified FROM movie WHERE slug IN (${placeholders})`)
+        .bind(...chunk)
+        .all<{ slug: string; source_hash: string; upstream_modified: number | null }>();
+      for (const row of res.results ?? []) {
+        out.set(row.slug, { sourceHash: row.source_hash, upstreamModified: row.upstream_modified });
+      }
+    }
+    return out;
+  }
+
+  /** Bumps only upstream_modified, for the F4 case: a title whose KKPhim
+   * modified.time moved but nothing hash-relevant did (hashMovie
+   * deliberately excludes modifiedAt). One indexed write instead of a full
+   * upsert, keeping the row's rail position honest with the feed. */
+  async setUpstreamModified(slug: string, modifiedAt: number): Promise<void> {
+    await this.db.prepare('UPDATE movie SET upstream_modified = ? WHERE slug = ?').bind(modifiedAt, slug).run();
+  }
+
   /** Keyset-paginated listing for /danh-sach/:type (plan §3.1: no OFFSET --
    * a deep-page crawl request would otherwise scan and bill every skipped
    * row against the D1 rows-read quota). Fetches limit+1 to know whether a
@@ -216,13 +264,25 @@ export class MovieRepository {
     return res.results ?? [];
   }
 
-  /** Home page (/) -- most-recently-synced catalog titles, single flat
-   * query, no pagination (the home page is a fixed-size showcase, not a
-   * listing -- see /danh-sach/:type for the paginated version of "recent
-   * titles"). */
+  /** Home page (/) -- most-recently-*upstream*-updated catalog titles,
+   * single flat query, no pagination (the home page is a fixed-size
+   * showcase, not a listing -- see /danh-sach/:type for the paginated
+   * version of "recent titles"). Ordered by upstream_modified (the
+   * source's own modified.time), not last_synced: last_synced is when
+   * THIS Worker wrote the row, which drifts independent of upstream
+   * freshness whenever the hero snapshot refresh (every 30 min) re-syncs a
+   * trending title and its vote_average/vote_count happens to have moved
+   * -- that used to push hero titles to the top of this rail too.
+   *
+   * Plain `ORDER BY upstream_modified DESC`, no COALESCE: it lets the
+   * planner use idx_movie_upstream_modified instead of building a temp
+   * B-tree (Q7 in docs/plan-incremental-sync-stall.md, 25-60k rows/miss).
+   * upsertMany binds `modifiedAt ?? now`, so the column is never NULL for a
+   * synced row and the COALESCE(upstream_modified, last_synced) fallback
+   * has nothing left to do. */
   async getRecentMovies(limit: number): Promise<MovieRow[]> {
     const res = await this.db
-      .prepare("SELECT * FROM movie WHERE tier = 'catalog' ORDER BY last_synced DESC LIMIT ?")
+      .prepare("SELECT * FROM movie WHERE tier = 'catalog' ORDER BY upstream_modified DESC LIMIT ?")
       .bind(limit)
       .all<MovieRow>();
     return res.results ?? [];
@@ -261,10 +321,13 @@ export class MovieRepository {
   // (src-ssr/api/routes.ts) -- worst case 200 x 24 = 4,800 rows scanned,
   // trivial against the 5M rows-read/day quota.
 
-  /** `/api/list?type=phim-moi-cap-nhat` -- newest across every type. */
+  /** `/api/list?type=phim-moi-cap-nhat` -- newest across every type. Same
+   * plain `upstream_modified DESC` ordering as getRecentMovies above (see
+   * that comment for why no COALESCE), so the paginated "see all" view
+   * stays consistent with the home rail. */
   async getRecentMoviesOffset(page: number, limit: number): Promise<MovieRow[]> {
     const res = await this.db
-      .prepare("SELECT * FROM movie WHERE tier = 'catalog' ORDER BY last_synced DESC LIMIT ? OFFSET ?")
+      .prepare("SELECT * FROM movie WHERE tier = 'catalog' ORDER BY upstream_modified DESC LIMIT ? OFFSET ?")
       .bind(limit, (page - 1) * limit)
       .all<MovieRow>();
     return res.results ?? [];
@@ -274,18 +337,27 @@ export class MovieRepository {
     return this.countByTier('catalog');
   }
 
-  /** `/api/list?type=<phim-le|phim-bo|hoat-hinh|tv-shows>` */
+  /** `/api/list?type=<phim-le|phim-bo|hoat-hinh|tv-shows>`. `tier =
+   * 'catalog'` excludes TMDB-only stubs (no stream, nothing to watch) from
+   * ever appearing in a browsable rail -- previously missing here even
+   * though getRecentMovies already had it. Plain `upstream_modified DESC`
+   * (see getRecentMovies) uses idx_movie_type_upstream_modified. */
   async getPageByTypeOffset(type: string, page: number, limit: number): Promise<MovieRow[]> {
     const res = await this.db
-      .prepare('SELECT * FROM movie WHERE type = ? ORDER BY last_synced DESC LIMIT ? OFFSET ?')
+      .prepare(
+        "SELECT * FROM movie WHERE type = ? AND tier = 'catalog' ORDER BY upstream_modified DESC LIMIT ? OFFSET ?"
+      )
       .bind(type, limit, (page - 1) * limit)
       .all<MovieRow>();
     return res.results ?? [];
   }
 
+  /** Tier-filtered to match getPageByTypeOffset above -- a stub counted
+   * here without being counted there would make /api/list's pagination
+   * total overshoot the actual number of pages it can serve. */
   async countByType(type: string): Promise<number> {
     const row = await this.db
-      .prepare('SELECT COUNT(*) as n FROM movie WHERE type = ?')
+      .prepare("SELECT COUNT(*) as n FROM movie WHERE type = ? AND tier = 'catalog'")
       .bind(type)
       .first<{ n: number }>();
     return row?.n ?? 0;

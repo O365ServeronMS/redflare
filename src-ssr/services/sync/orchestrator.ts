@@ -1,12 +1,12 @@
-import { cache } from 'cloudflare:workers';
-import type { Env } from '../../types/env';
 import { MovieRepository } from '../../repositories/movieRepository';
 import { EpisodeRepository } from '../../repositories/episodeRepository';
 import { RecommendationRepository } from '../../repositories/recommendationRepository';
+import { RecommendationFreshnessRepository } from '../../repositories/recommendationFreshnessRepository';
 import { TaxonomyRepository } from '../../repositories/taxonomyRepository';
 import { SearchRepository } from '../../repositories/searchRepository';
 import { SyncStateRepository } from '../../repositories/syncStateRepository';
 import { TmdbOverrideRepository } from '../../repositories/tmdbOverrideRepository';
+import { CatalogStatsRepository } from '../../repositories/catalogStatsRepository';
 import { KkphimClient } from './kkphimClient';
 import { TmdbClient } from './tmdbClient';
 import { syncOneMovie, type SyncOneResult } from './syncMovie';
@@ -14,26 +14,55 @@ import { normalizeStubMovie } from './normalize';
 import { hashMovie } from './hash';
 import { slugifyStub } from '../../lib/slugify';
 import { RateLimiter, PHIMAPI_AGGREGATE_RPS, TMDB_AGGREGATE_RPS } from './throttle';
-
-// Free-plan-only governor (ADR-0002 Finding 2 / plan §2.2). 85,000, not
-// 100,000: leaves ~15% headroom for FTS writes (Phase 6), the Phase 4
-// recommendation-resolve step, and estimate error -- discovered the hard
-// way once already in this project's history (D1's undocumented param cap;
-// this time the margin is deliberate, not a retrofit).
-const MAX_ROWS_PER_DAY = 85_000;
+import { MAX_ROWS_PER_DAY } from './writeBudget';
 
 // Matches the production worker's shard fan-out pattern (worker/lib/home.js,
 // worker/lib/mirror.js) rather than inventing a new one.
 const SHARD_COUNT = 5;
 const PER_SHARD_CONCURRENCY = 6; // Workers free/paid: 6 simultaneous outgoing connections/invocation
-// Backfill is complete (docs/plan-free-plan-migration.md) -- steady state only
-// needs to catch what's new since the last tick, not walk deep into history. 2,
-// not 1: cheap insurance against a single-page miss (feed reorder, a burst of
-// >1 page's worth of new titles in one 30-min window) without meaningfully
-// growing the external-subrequest footprint. If the cursor isn't crossed
-// within these pages the tick stops at 'page_limit' and does NOT advance the
-// cursor (see below), so a miss here is a delay, never data loss.
-const RECENT_PAGE_LIMIT = 2; // pages of /danh-sach/phim-moi-cap-nhat to scan before giving up on this tick
+// The feed scan (docs/plan-incremental-sync-stall.md Phase 2) walks
+// /danh-sach/phim-moi-cap-nhat newest-first and normally stops at the first
+// page every item of which is already in D1 with a matching upstream_modified
+// ('known_page'). This cap is the safety stop for when that never happens
+// (a large backlog after an outage, or a bug). Every page is one external
+// fetch out of the instance's 50 (see syncBudgetForPages below), so 12
+// pages still leaves room to sync 7 titles in that tick. Overridable via
+// [vars] RECENT_PAGE_CAP.
+const DEFAULT_RECENT_PAGE_CAP = 12;
+const RECENT_PAGE_CAP_MIN = 1;
+const RECENT_PAGE_CAP_MAX = 40;
+
+/** [vars] RECENT_PAGE_CAP, an integer clamped to [1, 40]. A missing or
+ * unparseable value falls back to DEFAULT_RECENT_PAGE_CAP. */
+function resolveRecentPageCap(env: Env): number {
+  const parsed = Number.parseInt((env.RECENT_PAGE_CAP ?? '').trim(), 10);
+  if (!Number.isFinite(parsed)) return DEFAULT_RECENT_PAGE_CAP;
+  return Math.min(RECENT_PAGE_CAP_MAX, Math.max(RECENT_PAGE_CAP_MIN, parsed));
+}
+
+// Workers Free allows 50 external subrequests per Workflow *instance*, not
+// per step (Workflows limits page). The first cron tick on Free
+// (2026-09-11) synced 11 titles, then every later fetch failed.
+// syncOneMovie makes at most 5: KKPhim detail, one canonical-alias
+// re-fetch, then TMDB detail + season + recommendations.
+export const INSTANCE_SUBREQUEST_BUDGET = 50;
+export const MAX_FETCHES_PER_SYNC = 5;
+
+// Resolve budget (docs/plan-recommendation-d1-reads.md Phase 3): the
+// resolve-workflow analogue of syncBudgetForPages above. resolveOneGroup's
+// worst case is kkphim.getByTmdbRef's lookup (1) plus everything
+// syncOneMovie can do on its own (MAX_FETCHES_PER_SYNC) when the target
+// turns out to be on KKPhim but not yet synced -- an upper bound, not the
+// actual count, since resolveOneGroup has no visibility into how many of
+// those syncOneMovie actually used.
+export const RESOLVE_MAX_CALLS_PER_GROUP = 1 + MAX_FETCHES_PER_SYNC;
+
+/** How many titles one Workflow instance can still sync after its feed scan
+ * spent `pagesScanned` fetches. The rest stay "unknown" in D1 and are
+ * picked up by the next tick. */
+export function syncBudgetForPages(pagesScanned: number): number {
+  return Math.max(0, Math.floor((INSTANCE_SUBREQUEST_BUDGET - pagesScanned) / MAX_FETCHES_PER_SYNC));
+}
 
 /** Versioned cursor for the recent feed. `slug` is a deterministic
  * tie-breaker/diagnostic value; equal-timestamp items are still scanned on
@@ -45,6 +74,7 @@ export interface RecentCursor {
 
 export type IncrementalStopReason =
   | 'cursor_crossed'
+  | 'known_page'
   | 'empty_page'
   | 'page_limit'
   | 'upstream_error'
@@ -109,10 +139,14 @@ export async function commitRecentCursor(env: Env, cursor: RecentCursor): Promis
 export async function persistRecentSummary(repos: ReturnType<typeof buildRepos>, result: IncrementalSyncResult): Promise<void> {
   try {
     await repos.syncState.set('recent:last_run', JSON.stringify({ ...result, recordedAt: new Date().toISOString() }));
-  } catch {
-    // Observability must never turn a completed sync into a failed sync. The
-    // structured console log remains available when this best-effort write is
-    // unavailable (for example during a transient D1 outage).
+  } catch (err) {
+    // Observability must never turn a completed sync into a failed sync --
+    // the structured console log below is the only trace this failure
+    // leaves; /__sync/status's recentSync field will just look stale.
+    console.error(JSON.stringify({
+      message: 'persistRecentSummary failed',
+      error: err instanceof Error ? err.message : String(err),
+    }));
   }
 }
 
@@ -134,10 +168,12 @@ export function buildRepos(env: Env) {
     movie: new MovieRepository(env.DB),
     episode: new EpisodeRepository(env.DB),
     recommendation: new RecommendationRepository(env.DB),
+    recommendationFreshness: new RecommendationFreshnessRepository(env.DB),
     taxonomy: new TaxonomyRepository(env.DB),
     search: new SearchRepository(env.DB),
     syncState: new SyncStateRepository(env.DB),
     tmdbOverride: new TmdbOverrideRepository(env.DB),
+    catalogStats: new CatalogStatsRepository(env.DB),
   };
 }
 
@@ -225,18 +261,21 @@ export interface RecentScanResult {
 /** The page-scanning half of incremental sync, extracted so a caller that
  * wants per-slug step boundaries (src-ssr/workflows/incrementalSyncWorkflow.ts)
  * can request just the candidate slug list without also getting
- * runIncrementalSync's own SELF-fan-out shape. Behavior identical to what
- * used to be inline in runIncrementalSync below -- scan
- * /danh-sach/phim-moi-cap-nhat pages newest-first until the last-seen cursor
- * is crossed. Items sharing the cursor timestamp are deliberately
- * re-scanned: KKPhim can reorder ties between pages, and a timestamp-only
- * stop at the first tie loses titles at that boundary. */
-export async function scanRecentSlugs(env: Env, pageLimit = RECENT_PAGE_LIMIT): Promise<RecentScanResult> {
+ * runIncrementalSync's own SELF-fan-out shape.
+ *
+ * Clock-free scan (docs/plan-incremental-sync-stall.md Phase 2): walk
+ * /danh-sach/phim-moi-cap-nhat newest-first and stop at the first page
+ * whose every item is already in D1 with an upstream_modified equal to the
+ * feed's modified.time ('known_page'). No before/after comparison against
+ * that timestamp -- KKPhim labels it +07 as Z (F3) -- and no persisted
+ * cursor gate: a slug that failed to sync earlier simply isn't "known"
+ * yet, so it's retried on the next tick automatically. `cursor:recent` is
+ * still read (to seed `newest`) and still written by the callers, but only
+ * as a diagnostic surfaced by /__sync/status. */
+export async function scanRecentSlugs(env: Env, pageLimit = resolveRecentPageCap(env)): Promise<RecentScanResult> {
   const repos = buildRepos(env);
   const clients = buildClients(env);
-  const rawCursor = await repos.syncState.get('cursor:recent');
-  const cursor = parseRecentCursor(rawCursor);
-  const cursorTime = cursor ? Date.parse(cursor.time) : 0;
+  const cursor = parseRecentCursor(await repos.syncState.get('cursor:recent'));
 
   const slugs: string[] = [];
   const seenSlugs = new Set<string>();
@@ -261,29 +300,25 @@ export async function scanRecentSlugs(env: Env, pageLimit = RECENT_PAGE_LIMIT): 
       discoveryStopReason = 'empty_page';
       break;
     }
-    let crossedCursor = false;
+    const markers = await repos.movie.getSyncMarkersBySlugs(items.map((item) => item.slug));
+    let changedOnPage = 0;
     for (const item of items) {
-      const t = item.modified?.time;
-      const itemTime = t ? Date.parse(t) : Number.NaN;
-      if (cursorTime > 0 && itemTime < cursorTime) {
-        crossedCursor = true;
-        // Do not abandon the rest of this page: an upstream reorder can put
-        // an equal-timestamp item after the first older item.
-        continue;
-      }
-      // A v2 cursor identifies one item already committed at the boundary.
-      // Skip that exact slug, but continue scanning every other equal-time
-      // item so a reordered page cannot hide a newly inserted title.
-      if (cursor && itemTime === cursorTime && item.slug === cursor.slug) continue;
       if (seenSlugs.has(item.slug)) continue;
+      const feedSeconds = Math.floor(Date.parse(item.modified.time) / 1000);
+      const marker = markers.get(item.slug);
+      // Already held at exactly this upstream_modified -> known, skip.
+      // Anything else (no row, different timestamp, an earlier failed
+      // sync) is a candidate to (re)sync this tick.
+      if (marker && marker.upstreamModified === feedSeconds) continue;
       seenSlugs.add(item.slug);
       slugs.push(item.slug);
-      const candidate = { time: t, slug: item.slug } satisfies RecentCursor;
+      changedOnPage++;
+      const candidate = { time: item.modified.time, slug: item.slug } satisfies RecentCursor;
       newest = newest ? newerCursor(newest, candidate) : candidate;
     }
-    if (crossedCursor) {
+    if (changedOnPage === 0) {
       scanComplete = true;
-      discoveryStopReason = 'cursor_crossed';
+      discoveryStopReason = 'known_page';
       break;
     }
   }
@@ -308,9 +343,9 @@ export async function scanRecentSlugs(env: Env, pageLimit = RECENT_PAGE_LIMIT): 
  * at all), then advances the cursor only if the whole pass completed
  * cleanly -- a partial failure re-scans the same window next tick rather
  * than silently skipping items. Retained for the manual /__sync/run route
- * and the legacy scheduled() cron path (src-ssr/index.ts) during the
- * Workflows migration soak period (docs/plan-free-plan-migration.md Phase
- * 4) -- src-ssr/workflows/incrementalSyncWorkflow.ts calls scanRecentSlugs
+ * (the scheduled() cron this used to also serve is retired as of
+ * docs/plan-free-plan-migration.md Phase 5) --
+ * src-ssr/workflows/incrementalSyncWorkflow.ts calls scanRecentSlugs
  * directly instead, so each slug gets its own step rather than being
  * batched into a handful of SELF-fanned invocations. */
 export async function runIncrementalSync(env: Env): Promise<IncrementalSyncResult> {
@@ -346,7 +381,7 @@ export async function runIncrementalSync(env: Env): Promise<IncrementalSyncResul
       // this Worker regardless of what URL is given (same pattern as
       // worker/lib/home.js's SELF usage). Kept as the real prod hostname
       // for consistency with that file, not because it's reachable.
-      env.SELF.fetch(`https://phim.bluesia.net/__sync/batch/${n}`, {
+      env.SELF.fetch(`https://film.bluesia.net/__sync/batch/${n}`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', 'x-cron-key': env.CRON_KEY ?? '' },
         body: JSON.stringify({ slugs: batch }),
@@ -383,7 +418,16 @@ export async function runIncrementalSync(env: Env): Promise<IncrementalSyncResul
     try {
       await repos.syncState.set('cursor:recent', JSON.stringify(newest));
       cursorAfter = newest;
-    } catch {
+    } catch (err) {
+      // Genuinely worth knowing about: every slug in this tick synced
+      // cleanly, but the cursor itself failed to persist, so the same
+      // window gets rescanned next tick (see stopReason below) -- not a
+      // silent no-op like the D1-unavailable branches elsewhere in this
+      // file that fall back to a documented safe default.
+      console.error(JSON.stringify({
+        message: 'commitRecentCursor failed',
+        error: err instanceof Error ? err.message : String(err),
+      }));
       cursorWriteFailed = true;
       totals.failed++;
     }
@@ -598,10 +642,36 @@ export const RESOLVE_BATCH_SIZE = 300;
 // smaller page keeps D1 writes and cache invalidation bounded per cron.
 const REQUEUE_BATCH_SIZE = 100;
 const REQUEUE_CURSOR_KEY = 'recommendation:requeue_cursor';
-const CACHE_PURGE_TAGS_PER_CALL = 100;
+// Q3 fix (docs/plan-recommendation-d1-reads.md Phase 1): getOverflowGroupsForRequeue's
+// CTE scans the whole overflow set (~77k rows, ~94k rows read/call). The
+// only branch it can still do that requeueTarget's event-driven hook in
+// syncMovie.ts doesn't already cover is reopening stub-eligible candidates
+// when MAX_STUBS headroom frees up -- worth checking at most once a day,
+// not once a tick.
+const REQUEUE_SCAN_INTERVAL_MS = 24 * 60 * 60 * 1000;
+const REQUEUE_SCAN_AT_KEY = 'recommendation:requeue_scan_at';
 // ADR-0002 Finding 3: only materialize a stub for a target enough catalog
 // movies actually point at to be worth a whole extra D1 row + TMDB fetch.
 const STUB_MIN_REFCOUNT = 2;
+
+// docs/state-free-plan-migration.md Phase 7: repos.movie.countByTier('stub')
+// was a full table scan (no index on movie.tier, and even with one the
+// scan cost would be proportional to the ~30k catalog rows, not the ~1k
+// stub rows being counted) run on every resolve tick just to check
+// MAX_STUBS headroom. Stubs are only ever created below, in resolveOneGroup
+// -- never deleted or promoted out of tier='stub' -- so a running counter
+// in sync_state is exact, not an approximation. Lazily seeded from one real
+// count the first time this key is missing (e.g. right after this change
+// deploys).
+const STUB_COUNT_KEY = 'movie:stub_count';
+
+export async function getStubCount(repos: Repositories): Promise<number> {
+  const stored = await repos.syncState.get(STUB_COUNT_KEY);
+  if (stored !== null) return Number(stored);
+  const counted = await repos.movie.countByTier('stub');
+  await repos.syncState.set(STUB_COUNT_KEY, String(counted));
+  return counted;
+}
 
 export interface ResolveTickResult {
   groupsSeen: number;
@@ -611,7 +681,6 @@ export interface ResolveTickResult {
   resolvedToStub: number;
   overflow: number;
   retryable: number;
-  cacheTagsPurged: number;
   stubCount: number;
   maxStubs: number;
   durationMs: number;
@@ -643,6 +712,17 @@ function parseRequeueCursor(value: string | null) {
 }
 
 export async function requeueOverflowGroups(repos: Repositories, maxStubs: number, stubCount: number) {
+  // No stub headroom -> branch 2 (stub-eligible) is dead and branch 1
+  // (target now in catalog) is already handled by requeueTarget. Skip
+  // without touching D1 at all.
+  if (maxStubs <= stubCount) return { candidates: 0, requeued: 0 };
+
+  // Raising MAX_STUBS reopens this scan; the first run after that happens
+  // within REQUEUE_SCAN_INTERVAL_MS, not instantly -- delete
+  // recommendation:requeue_scan_at from sync_state to force it sooner.
+  const lastScanAt = Number((await repos.syncState.get(REQUEUE_SCAN_AT_KEY)) ?? '0');
+  if (Date.now() - lastScanAt < REQUEUE_SCAN_INTERVAL_MS) return { candidates: 0, requeued: 0 };
+
   let cursor = parseRequeueCursor(await repos.syncState.get(REQUEUE_CURSOR_KEY));
   const includeStubEligible = maxStubs > stubCount;
   let candidates = await repos.recommendation.getOverflowGroupsForRequeue(
@@ -674,37 +754,9 @@ export async function requeueOverflowGroups(repos: Repositories, maxStubs: numbe
   } else {
     await repos.syncState.delete(REQUEUE_CURSOR_KEY);
   }
+  await repos.syncState.set(REQUEUE_SCAN_AT_KEY, String(Date.now()));
 
   return { candidates: candidates.length, requeued: requeue.length };
-}
-
-async function purgeRecommendationCache(repos: Repositories, targetTmdbId: number, targetType: 'movie' | 'tv') {
-  const tags = await repos.recommendation.getSourceCacheTagsForTarget(targetTmdbId, targetType);
-  let purged = 0;
-  for (let i = 0; i < tags.length; i += CACHE_PURGE_TAGS_PER_CALL) {
-    try {
-      const chunk = tags.slice(i, i + CACHE_PURGE_TAGS_PER_CALL);
-      await cache.purge({ tags: chunk });
-      purged += chunk.length;
-    } catch {
-      break; // edge commit is already durable; the normal 60s TTL is safe fallback
-    }
-  }
-  return purged;
-}
-
-async function resolveTarget(
-  repos: Repositories,
-  targetTmdbId: number,
-  targetType: 'movie' | 'tv',
-  slug: string
-): Promise<number> {
-  await repos.recommendation.markResolved(targetTmdbId, targetType, slug);
-  try {
-    return await purgeRecommendationCache(repos, targetTmdbId, targetType);
-  } catch {
-    return 0;
-  }
 }
 
 export interface ResolveGroup {
@@ -715,7 +767,19 @@ export interface ResolveGroup {
 
 export interface ResolveGroupOutcome {
   kind: 'resolved_existing' | 'resolved_stub' | 'overflow' | 'retryable';
-  cacheTagsPurged: number;
+  // Upper-bound estimate of external (KKPhim/TMDB) subrequests this group
+  // spent -- Phase 3 (docs/plan-recommendation-d1-reads.md): callers budget
+  // against INSTANCE_SUBREQUEST_BUDGET using this, so it must never
+  // undercount. Local resolutions cost 0 (a D1 read only); every other path
+  // starts with the 1-call KKPhim lookup and adds from there.
+  externalCalls: number;
+  // D1 rows (index writes included) this group actually wrote -- Phase 2
+  // (docs/plan-free-tier-overrun.md 2.3): callers accumulate this into
+  // SyncStateRepository.addRowsWrittenToday. 0 on every retryable branch
+  // (nothing was written). markResolved/markAttempted always affect exactly
+  // `refCount` rows (their WHERE clause is the same target_slug IS NULL
+  // filter that produced refCount), at 3 rows each (1 row + 2 index).
+  rowsWritten: number;
 }
 
 /** One (target_tmdb_id, target_type) group's worth of the three-tier
@@ -749,50 +813,57 @@ export async function resolveOneGroup(
 
   const local = await repos.movie.getCanonicalTargetByTmdbRef(targetType, targetTmdbId);
   if (local) {
-    const cacheTagsPurged = await resolveTarget(repos, targetTmdbId, targetType, local.slug);
-    return { kind: 'resolved_existing', cacheTagsPurged };
+    await repos.recommendation.markResolved(targetTmdbId, targetType, local.slug);
+    return { kind: 'resolved_existing', externalCalls: 0, rowsWritten: refCount * 3 };
   }
 
   const onKkphim = await clients.kkphim.getByTmdbRef(targetType, targetTmdbId);
-  if (onKkphim.kind === 'retryable_error') return { kind: 'retryable', cacheTagsPurged: 0 };
+  if (onKkphim.kind === 'retryable_error') return { kind: 'retryable', externalCalls: 1, rowsWritten: 0 };
   if (onKkphim.kind === 'found') {
+    // Upper bound, not the actual count -- see ResolveGroupOutcome.
+    const externalCalls = RESOLVE_MAX_CALLS_PER_GROUP;
     const synced = await syncOneMovie(env, onKkphim.data.movie.slug, clients, repos);
     if (synced.outcome !== 'written' && synced.outcome !== 'unchanged') {
-      return { kind: 'retryable', cacheTagsPurged: 0 };
+      return { kind: 'retryable', externalCalls, rowsWritten: 0 };
     }
     const target = await repos.movie.getBySlug(onKkphim.data.movie.slug);
-    if (!target) return { kind: 'retryable', cacheTagsPurged: 0 };
-    const cacheTagsPurged = await resolveTarget(repos, targetTmdbId, targetType, target.slug);
-    return { kind: 'resolved_existing', cacheTagsPurged };
+    if (!target) return { kind: 'retryable', externalCalls, rowsWritten: synced.rowsWritten };
+    await repos.recommendation.markResolved(targetTmdbId, targetType, target.slug);
+    return { kind: 'resolved_existing', externalCalls, rowsWritten: synced.rowsWritten + refCount * 3 };
   }
 
   if (maxStubs > 0 && refCount >= STUB_MIN_REFCOUNT && stubCountRef.count < maxStubs) {
     const tmdbDetail = await clients.tmdb.getDetailResult(targetType, targetTmdbId);
+    const externalCalls = 2; // KKPhim lookup above + this TMDB detail call.
     const rawTitle = tmdbDetail.kind === 'success' ? tmdbDetail.data.title || tmdbDetail.data.name : '';
     if (tmdbDetail.kind === 'success' && rawTitle) {
       const slug = slugifyStub(rawTitle, targetType, targetTmdbId);
       const stub = normalizeStubMovie(slug, tmdbDetail.data, targetTmdbId, targetType);
       const hash = hashMovie(stub);
-      await repos.movie.upsertMany([{ movie: stub, hash }]);
+      const written = await repos.movie.upsertMany([{ movie: stub, hash }]);
       await repos.search.indexMovie(slug, stub.title, stub.originalTitle);
-      const cacheTagsPurged = await resolveTarget(repos, targetTmdbId, targetType, slug);
+      await repos.recommendation.markResolved(targetTmdbId, targetType, slug);
       stubCountRef.count++;
-      return { kind: 'resolved_stub', cacheTagsPurged };
+      await repos.syncState.set(STUB_COUNT_KEY, String(stubCountRef.count));
+      return { kind: 'resolved_stub', externalCalls, rowsWritten: written + refCount * 3 };
     }
-    if (tmdbDetail.kind === 'retryable_error') return { kind: 'retryable', cacheTagsPurged: 0 };
+    if (tmdbDetail.kind === 'retryable_error') return { kind: 'retryable', externalCalls, rowsWritten: 0 };
+    // A successful TMDB lookup with no usable title still falls through to
+    // overflow -- 2 calls were spent either way.
+    await repos.recommendation.markAttempted(targetTmdbId, targetType);
+    return { kind: 'overflow', externalCalls, rowsWritten: refCount * 3 };
   }
 
   await repos.recommendation.markAttempted(targetTmdbId, targetType);
-  return { kind: 'overflow', cacheTagsPurged: 0 };
+  return { kind: 'overflow', externalCalls: 1, rowsWritten: refCount * 3 };
 }
 
 /** Phase 4 (plan §4, ADR-0002 Finding 3) -- the three-tier recommendation
- * resolve, batched over resolveOneGroup above. Cron-driven for the same
- * reason backfill is (services/sync/orchestrator.ts runBackfillTick doc
- * comment): no CRON_KEY needed to operate it. Retained for the manual
- * /__sync/resolve-recommendations route and the legacy scheduled() cron
- * path during the Workflows migration soak period
- * (docs/plan-free-plan-migration.md Phase 4) --
+ * resolve, batched over resolveOneGroup above. Retained for the manual
+ * /__sync/resolve-recommendations route (the scheduled() cron this used to
+ * also serve is retired as of docs/plan-free-plan-migration.md Phase 5 --
+ * it was in fact the job that repeatedly exceeded CPU there, per
+ * docs/state-free-plan-migration.md Phase 5) --
  * src-ssr/workflows/recommendationResolveWorkflow.ts calls resolveOneGroup
  * directly instead, chunked into small per-batch steps rather than one
  * wall-time-bounded loop (docs/state-free-plan-migration.md Phase 0 audit:
@@ -804,7 +875,7 @@ export async function runRecommendationResolveTick(env: Env): Promise<ResolveTic
   const clients = buildClients(env, 1);
   const configuredMaxStubs = Number(env.MAX_STUBS ?? '0');
   const maxStubs = Number.isFinite(configuredMaxStubs) ? Math.max(0, Math.floor(configuredMaxStubs)) : 0;
-  const stubCountRef = { count: maxStubs > 0 ? await repos.movie.countByTier('stub') : 0 };
+  const stubCountRef = { count: maxStubs > 0 ? await getStubCount(repos) : 0 };
   const requeue = await requeueOverflowGroups(repos, maxStubs, stubCountRef.count);
   const groups = await repos.recommendation.getUnresolvedGroupedByTarget(RESOLVE_BATCH_SIZE);
   const deadline = Date.now() + RESOLVE_TICK_BUDGET_MS;
@@ -813,19 +884,29 @@ export async function runRecommendationResolveTick(env: Env): Promise<ResolveTic
   let resolvedToStub = 0;
   let overflow = 0;
   let retryable = 0;
-  let cacheTagsPurged = 0;
   let groupsSeen = 0;
+  // Phase 3 (docs/plan-recommendation-d1-reads.md): this route runs in one
+  // Workflow-less fetch invocation, so it shares the same 50/instance
+  // subrequest cap the Workflow enforces across steps -- track it inline
+  // instead.
+  let callsUsed = 0;
 
   for (const group of groups) {
     if (Date.now() >= deadline) break;
+    if (callsUsed + RESOLVE_MAX_CALLS_PER_GROUP > INSTANCE_SUBREQUEST_BUDGET) break;
     groupsSeen++;
     const outcome = await resolveOneGroup(env, repos, clients, group, maxStubs, stubCountRef);
-    cacheTagsPurged += outcome.cacheTagsPurged;
+    callsUsed += outcome.externalCalls;
     if (outcome.kind === 'resolved_existing') resolvedToExisting++;
     else if (outcome.kind === 'resolved_stub') resolvedToStub++;
     else if (outcome.kind === 'overflow') overflow++;
     else retryable++;
   }
+
+  // Only a new stub changes any catalog_stats count (a stub gets a real
+  // `type` value, see normalizeStubMovie) -- resolving to an existing
+  // target just rewrites a foreign key, never a movie row.
+  if (resolvedToStub > 0) await repos.catalogStats.refresh();
 
   return {
     groupsSeen,
@@ -835,7 +916,6 @@ export async function runRecommendationResolveTick(env: Env): Promise<ResolveTic
     resolvedToStub,
     overflow,
     retryable,
-    cacheTagsPurged,
     stubCount: stubCountRef.count,
     maxStubs,
     durationMs: Date.now() - startedAt,

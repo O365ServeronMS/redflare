@@ -1,8 +1,7 @@
-import { cache } from 'cloudflare:workers';
-import type { Env } from '../../types/env';
 import { MovieRepository } from '../../repositories/movieRepository';
 import { EpisodeRepository } from '../../repositories/episodeRepository';
 import { RecommendationRepository } from '../../repositories/recommendationRepository';
+import { RecommendationFreshnessRepository } from '../../repositories/recommendationFreshnessRepository';
 import { TaxonomyRepository } from '../../repositories/taxonomyRepository';
 import { SearchRepository } from '../../repositories/searchRepository';
 import { KkphimClient } from './kkphimClient';
@@ -35,6 +34,7 @@ export async function syncOneMovie(
     movie: MovieRepository;
     episode: EpisodeRepository;
     recommendation: RecommendationRepository;
+    recommendationFreshness: RecommendationFreshnessRepository;
     taxonomy: TaxonomyRepository;
     search: SearchRepository;
     tmdbOverride: TmdbOverrideRepository;
@@ -80,8 +80,18 @@ export async function syncOneMovie(
     const movie = normalizeMovie(detail, tmdbDetail, tmdbSeasonDetail, recIds, tmdbRef);
     const hash = hashMovie(movie);
 
-    const existingHash = (await repos.movie.getHashesBySlugs([slug])).get(slug);
-    if (existingHash === hash) return { slug, outcome: 'unchanged', rowsWritten: 0 };
+    const marker = (await repos.movie.getSyncMarkersBySlugs([slug])).get(slug);
+    if (marker?.sourceHash === hash) {
+      // Nothing hash-relevant changed, but KKPhim's modified.time may have
+      // moved (F4: hashMovie deliberately excludes modifiedAt). Bump
+      // upstream_modified alone -- one indexed write, no full upsert -- so
+      // the row's rail position keeps tracking the feed.
+      if (movie.modifiedAt !== null && movie.modifiedAt !== marker.upstreamModified) {
+        await repos.movie.setUpstreamModified(slug, movie.modifiedAt);
+        return { slug, outcome: 'unchanged', rowsWritten: 1 };
+      }
+      return { slug, outcome: 'unchanged', rowsWritten: 0 };
+    }
 
     const written = await repos.movie.upsertMany([{ movie, hash }]);
     await repos.episode.replaceForSlug(slug, movie.episodes);
@@ -93,6 +103,31 @@ export async function syncOneMovie(
     }
     await repos.taxonomy.syncMovieTaxonomy(slug, movie.genres, movie.countries);
     await repos.search.indexMovie(slug, movie.title, movie.originalTitle);
+    // Q3 fix (docs/plan-recommendation-d1-reads.md Phase 1): this movie's
+    // TMDB identity may be exactly what an overflow edge elsewhere has been
+    // waiting for -- reopen just that group instead of relying on the
+    // periodic full-table scan. Only reachable on the `written` branch
+    // (this function's own tmdb_id/tmdb_type are not part of hashMovie, so
+    // a title whose TMDB identity changes with nothing else hash-relevant
+    // changing stays `unchanged` and won't retrigger this -- accepted,
+    // extremely rare).
+    if (tmdbId && tmdbType) {
+      await repos.recommendation.requeueTarget(tmdbType, tmdbId);
+      // Q6 fix (docs/plan-recommendation-d1-reads.md Phase 2): this fetch
+      // above already called TMDB recommendations for `slug` -- record it
+      // as a freshness attempt so getDueSources never needs to anti-join
+      // `movie` to find sources that have never been recorded (0018 seeds
+      // the backlog; this keeps every future write in sync going forward).
+      // A retryable TMDB response leaves last_success_at untouched
+      // (RecommendationFreshnessRepository.markAttempt's CASE), same
+      // semantics as refreshOneSource.
+      await repos.recommendationFreshness.markAttempt(
+        slug,
+        recommendation.kind === 'success'
+          ? (recommendation.ids.length === 0 ? 'valid_empty' : 'success')
+          : 'retryable_error'
+      );
+    }
 
     const rowsWritten =
       written
@@ -101,30 +136,20 @@ export async function syncOneMovie(
       + movie.genres.length * 2
       + movie.countries.length * 2;
 
-    // Purges detail + player (both tagged `movie:<slug>`, Phase 5). List/
-    // genre/country pages that include this title are NOT purged here --
-    // there's no bounded way to know every listing a movie could appear on
-    // without querying them, so those rely on their own 60s max-age to
-    // pick up the change instead of exact invalidation.
-    //
-    // Wrapped in try/catch, not just `.catch()` on the promise -- found
-    // 2026-08-07 (Phase F3 verification) that cache.purge() throws
-    // SYNCHRONOUSLY ("cache.purge is not a function") under
-    // `wrangler dev --remote`, before it ever returns a promise for
-    // `.catch()` to attach to. That crashed every single sync attempted
-    // through dev preview, even though real deployed production has been
-    // writing successfully the whole time (movie count climbing steadily
-    // across this session) -- Workers Caching's purge API isn't fully
-    // simulated in the preview tunnel. A purge failing should never cost a
-    // real write that already succeeded.
-    try {
-      await cache.purge({ tags: [`movie:${slug}`] });
-    } catch {
-      /* best-effort -- see note above */
-    }
-
+    // No per-title cache purge -- a changed title just rides out
+    // cache/control.ts's max-age=60 like every other /api/* response. Exact
+    // invalidation was tried and dropped: it needed per-item purge calls
+    // that risked the Free plan's purge rate limit, and there was no
+    // bounded way to also purge the list/genre/country pages a title
+    // appears on anyway. `GET /__sync/purge-cache` (routes/sync.ts) covers
+    // the "I need it gone right now" case globally instead.
     return { slug, outcome: 'written', rowsWritten };
-  } catch {
+  } catch (err) {
+    console.error(JSON.stringify({
+      message: 'syncOneMovie failed',
+      slug,
+      error: err instanceof Error ? err.message : String(err),
+    }));
     return { slug, outcome: 'error', rowsWritten: 0 };
   }
 }

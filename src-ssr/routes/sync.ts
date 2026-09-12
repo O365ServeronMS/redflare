@@ -1,5 +1,4 @@
 import { Hono } from 'hono';
-import type { Env } from '../types/env';
 import { requireCronKey } from '../middleware/cronKey';
 import {
   syncSlugBatch,
@@ -11,11 +10,15 @@ import { SyncStateRepository } from '../repositories/syncStateRepository';
 import { MovieRepository } from '../repositories/movieRepository';
 import { RecommendationRepository } from '../repositories/recommendationRepository';
 import { HeroSnapshotRepository } from '../repositories/heroSnapshotRepository';
-import { applyNoStore } from '../cache/control';
+import { applyNoStore, purgeEverything } from '../cache/control';
 import { SAMPLE_RATE } from '../middleware/requestSampler';
 import { refreshHeroSnapshot } from '../services/sync/heroSnapshot';
+import { INCREMENTAL_STALE_SECONDS, HERO_STALE_SECONDS } from '../services/sync/dispatch';
 
 const FREE_PLAN_DAILY_REQUEST_LIMIT = 100_000;
+// D1's real hard cap (Free plan) -- distinct from writeBudget.ts's
+// MAX_ROWS_PER_DAY governor threshold (85,000), which trips before this.
+const D1_DAILY_ROW_WRITE_LIMIT = 100_000;
 
 function parseStoredJson(value: string | null): unknown {
   if (!value) return null;
@@ -83,6 +86,24 @@ syncRoute.post('/__sync/refresh-hero', async (c) => {
   return c.json(result);
 });
 
+// The "Purge Everything" button for this Worker's cache. The Cloudflare
+// dashboard's zone-level Purge Everything does NOT affect Workers Caching
+// ("no zone-level purge ... affects Workers Caching content", Cloudflare
+// docs /workers/cache/purge/) -- that only worked back when this project
+// cached via caches.default. This route is the equivalent, and it runs on
+// the default entrypoint, which is where every /api/* response is actually
+// cached, so the entrypoint scoping is correct by construction.
+//
+//   curl -sH "x-cron-key: $CRON_KEY" https://film.bluesia.net/__sync/purge-cache
+//
+// A deploy (`git push origin main`) also clears everything on its own --
+// the Worker version is part of the cache key (wrangler.toml [cache]).
+// Use this when you want it cleared WITHOUT shipping a deploy.
+syncRoute.get('/__sync/purge-cache', async (c) => {
+  const ok = await purgeEverything();
+  return c.json({ purgedEverything: ok }, ok ? 200 : 503);
+});
+
 syncRoute.get('/__sync/status', async (c) => {
   const syncState = new SyncStateRepository(c.env.DB);
   const movieRepo = new MovieRepository(c.env.DB);
@@ -118,10 +139,33 @@ syncRoute.get('/__sync/status', async (c) => {
   // per-request.
   const estimatedRequestsToday = sampledRequests * SAMPLE_RATE;
 
+  // Phase 4: surface how long since each job last succeeded, and a
+  // straight stale/not-stale verdict, so a stall like 2026-09-07's shows
+  // here instead of only in a diff of catalogMovieCount weeks later.
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  const recent = parseStoredJson(recentLastRun);
+  const recordedAtMs =
+    recent && typeof recent === 'object' && typeof (recent as Record<string, unknown>).recordedAt === 'string'
+      ? Date.parse((recent as Record<string, unknown>).recordedAt as string)
+      : Number.NaN;
+  const incrementalAgeSeconds = Number.isNaN(recordedAtMs)
+    ? null
+    : Math.max(0, nowSeconds - Math.floor(recordedAtMs / 1000));
+  const heroAgeSeconds = heroRefresh.lastSuccessAt === null
+    ? null
+    : Math.max(0, nowSeconds - heroRefresh.lastSuccessAt);
+
   return c.json({
     cursorRecent: cursor,
-    recentSync: parseStoredJson(recentLastRun),
+    recentSync: recent && typeof recent === 'object'
+      ? { ...(recent as Record<string, unknown>), ageSeconds: incrementalAgeSeconds }
+      : recent,
+    stale: {
+      incremental: incrementalAgeSeconds === null || incrementalAgeSeconds > INCREMENTAL_STALE_SECONDS,
+      hero: heroAgeSeconds === null || heroAgeSeconds > HERO_STALE_SECONDS,
+    },
     rowsWrittenToday: rowsToday,
+    rowsWrittenTodayNote: 'estimate; counts row+index writes from sync/hero/recommendation/stats paths only',
     backfillMode: c.env.BACKFILL_MODE ?? 'free',
     catalogMovieCount: catalogCount,
     stubMovieCount: stubCount,
@@ -145,6 +189,7 @@ syncRoute.get('/__sync/status', async (c) => {
       estimatedRequestsToday,
       freeplanDailyLimit: FREE_PLAN_DAILY_REQUEST_LIMIT,
       estimatedPercentUsed: Math.round((estimatedRequestsToday / FREE_PLAN_DAILY_REQUEST_LIMIT) * 1000) / 10,
+      rowsWrittenPercentUsed: Math.round((rowsToday / D1_DAILY_ROW_WRITE_LIMIT) * 1000) / 10,
     },
   });
 });

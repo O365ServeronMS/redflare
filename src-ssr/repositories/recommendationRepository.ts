@@ -46,12 +46,36 @@ export class RecommendationRepository {
   }
 
   /** Source-only refresh preserves slugs TMDB still returns, so rank refresh
-   * does not temporarily turn an already-rendering rail into pending edges. */
-  async replaceTargetsPreservingResolvedForSlug(slug: string, edges: readonly RecommendationEdge[]): Promise<void> {
+   * does not temporarily turn an already-rendering rail into pending edges.
+   * Returns whether it actually wrote anything -- Phase 4
+   * (docs/plan-recommendation-d1-reads.md): refreshOneSource used to
+   * DELETE+INSERT the full edge set (~15 edges, ~75 rows written counting
+   * indexes) every tick even when TMDB returned the exact same ranked list,
+   * ~36k writes/day at the current 20-sources/hour cadence against the
+   * Free 100k/day write cap. `ORDER BY sort_order` (idx_rec_lookup already
+   * covers it) makes the index-wise comparison below valid without an
+   * extra sort -- `edges` is always already in ascending sort_order from
+   * its caller. */
+  async replaceTargetsPreservingResolvedForSlug(slug: string, edges: readonly RecommendationEdge[]): Promise<number> {
     const current = await this.db.prepare(
-      'SELECT target_tmdb_id, target_type, target_slug FROM recommendation WHERE slug = ?'
-    ).bind(slug).all<{ target_tmdb_id: number; target_type: string; target_slug: string | null }>();
-    const resolved = new Map((current.results ?? []).map((row) => [
+      'SELECT target_tmdb_id, target_type, target_slug, sort_order FROM recommendation WHERE slug = ? ORDER BY sort_order'
+    ).bind(slug).all<{ target_tmdb_id: number; target_type: string; target_slug: string | null; sort_order: number }>();
+    const currentRows = current.results ?? [];
+
+    if (
+      currentRows.length === edges.length
+      && edges.every((edge, i) => {
+        const row = currentRows[i];
+        return row !== undefined
+          && row.target_tmdb_id === edge.targetTmdbId
+          && row.target_type === edge.targetType
+          && row.sort_order === edge.sortOrder;
+      })
+    ) {
+      return 0;
+    }
+
+    const resolved = new Map(currentRows.map((row) => [
       `${row.target_type}:${row.target_tmdb_id}`, row.target_slug,
     ]));
     if (edges.length > 0) {
@@ -78,6 +102,10 @@ export class RecommendationRepository {
       }
     }
     await this.db.batch(statements);
+    // Phase 2 (docs/plan-free-tier-overrun.md 2.2 row-accounting table):
+    // recommendation has 2 indexes besides its PK, so a DELETE+INSERT of a
+    // row costs 6 writes (3 for the deleted row, 3 for the inserted one).
+    return edges.length * 6;
   }
 
   /** Reads last-good target refs when a TMDB recommendation request fails. */
@@ -191,6 +219,23 @@ export class RecommendationRepository {
     }));
   }
 
+  /** Event-driven replacement for the periodic overflow scan (Q3 in
+   * docs/plan-recommendation-d1-reads.md: the CTE in getOverflowGroupsForRequeue
+   * read ~94k rows/tick to find groups reopened by a target landing in the
+   * catalog -- normally just a handful). Called from syncOneMovie right
+   * after a movie with this TMDB identity is written, so only this one
+   * group's rows are touched via idx_rec_overflow. */
+  async requeueTarget(targetType: TmdbType, targetTmdbId: number): Promise<void> {
+    await this.db
+      .prepare(
+        `UPDATE recommendation SET resolve_attempted = 0
+         WHERE target_tmdb_id = ? AND target_type = ?
+           AND target_slug IS NULL AND resolve_attempted = 1`
+      )
+      .bind(targetTmdbId, targetType)
+      .run();
+  }
+
   async requeueAttemptedGroups(groups: readonly RecommendationTargetGroup[]): Promise<void> {
     if (groups.length === 0) return;
     await this.db.batch(groups.map((group) => this.db
@@ -200,20 +245,6 @@ export class RecommendationRepository {
            AND target_slug IS NULL AND resolve_attempted = 1`
       )
       .bind(group.targetTmdbId, group.targetType)));
-  }
-
-  /** Source detail API tags to purge after a target-group edge write commits. */
-  async getSourceCacheTagsForTarget(targetTmdbId: number, targetType: TmdbType): Promise<string[]> {
-    const res = await this.db
-      .prepare(
-        `SELECT DISTINCT m.tmdb_type, m.tmdb_id
-         FROM recommendation r JOIN movie m ON m.slug = r.slug
-         WHERE r.target_tmdb_id = ? AND r.target_type = ?
-           AND m.tmdb_id IS NOT NULL AND m.tmdb_type IN ('movie', 'tv')`
-      )
-      .bind(targetTmdbId, targetType)
-      .all<{ tmdb_type: TmdbType; tmdb_id: number }>();
-    return (res.results ?? []).map((row) => `recommendation:${row.tmdb_type}:${row.tmdb_id}`);
   }
 
   /** Resolves every edge sharing this (target_tmdb_id, target_type) to a
