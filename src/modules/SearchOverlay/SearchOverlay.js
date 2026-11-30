@@ -83,12 +83,12 @@ export function renderSearchOverlay(container) {
   
   const searchIcon = document.createElement('div');
   searchIcon.className = 'search-overlay__input-icon';
-  searchIcon.innerHTML = `<svg viewBox="0 0 24 24" width="32" height="32" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>`;
+  searchIcon.innerHTML = `<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>`;
 
   const input = document.createElement('input');
   input.className = 'search-overlay__input';
   input.type = 'text';
-  input.placeholder = 'Phim, đạo diễn, diễn viên...';
+  input.placeholder = 'Tìm phim';
   input.autocomplete = 'off';
 
   searchWrapper.appendChild(searchIcon);
@@ -97,7 +97,7 @@ export function renderSearchOverlay(container) {
   const closeBtn = document.createElement('button');
   closeBtn.className = 'search-overlay__close';
   closeBtn.setAttribute('aria-label', 'Đóng tìm kiếm');
-  closeBtn.innerHTML = `<svg viewBox="0 0 24 24" width="32" height="32" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>`;
+  closeBtn.innerHTML = `<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>`;
 
   header.appendChild(searchWrapper);
   header.appendChild(closeBtn);
@@ -216,7 +216,7 @@ export function renderSearchOverlay(container) {
 
     const heading = document.createElement('h3');
     heading.className = 'search-overlay__recent-title';
-    heading.innerHTML = `<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><polyline points="12 6 12 12 16 14"></polyline></svg> Tìm kiếm gần đây`;
+    heading.innerHTML = `<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><polyline points="12 6 12 12 16 14"></polyline></svg> Tìm kiếm gần đây`;
     
     const clearAllBtn = document.createElement('button');
     clearAllBtn.className = 'search-overlay__recent-clear';
@@ -247,7 +247,7 @@ export function renderSearchOverlay(container) {
 
       const removeBtn = document.createElement('button');
       removeBtn.className = 'search-overlay__recent-remove';
-      removeBtn.innerHTML = `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>`;
+      removeBtn.innerHTML = `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>`;
       removeBtn.setAttribute('aria-label', 'Xoá từ khoá');
       removeBtn.addEventListener('click', (e) => {
         e.stopPropagation();

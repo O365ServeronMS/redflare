@@ -1,18 +1,14 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { afterEach, test } from 'node:test';
-import { Miniflare } from 'miniflare';
+import { newD1Miniflare } from './miniflareD1.mjs';
 import { HeroSnapshotRepository } from '../src-ssr/repositories/heroSnapshotRepository.ts';
 
 const instances = [];
 afterEach(async () => Promise.all(instances.splice(0).map((mf) => mf.dispose())));
 
 async function setup() {
-  const mf = new Miniflare({
-    modules: true,
-    script: 'export default { fetch() { return new Response("ok"); } };',
-    d1Databases: { DB: crypto.randomUUID() },
-  });
+  const mf = newD1Miniflare();
   instances.push(mf);
   const db = await mf.getD1Database('DB');
   await db.batch([
@@ -28,7 +24,7 @@ async function setup() {
 const metadata = {
   lastSuccessAt: 1_800_000_000,
   lastAttemptAt: 1_800_000_005,
-  result: { tmdbCount: 20, matchedCount: 2, notFoundCount: 18, failedCount: 0 },
+  result: { tmdbCount: 20, matchedCount: 2, notFoundCount: 18, failedCount: 0, budgetSkipped: 0 },
 };
 
 test('keeps sparse rank order, rejects duplicate TMDB IDs, and accepts empty snapshots', async () => {
@@ -57,7 +53,7 @@ test('keeps sparse rank order, rejects duplicate TMDB IDs, and accepts empty sna
   const empty = {
     lastSuccessAt: metadata.lastSuccessAt + 60,
     lastAttemptAt: metadata.lastAttemptAt + 60,
-    result: { tmdbCount: 0, matchedCount: 0, notFoundCount: 0, failedCount: 0 },
+    result: { tmdbCount: 0, matchedCount: 0, notFoundCount: 0, failedCount: 0, budgetSkipped: 0 },
   };
   await repo.replaceSnapshot([], empty);
   assert.deepEqual(await repo.getRankedMovies(), []);

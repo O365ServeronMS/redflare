@@ -189,7 +189,7 @@ export async function renderMovieDetail(container, slug) {
   if (movie.vote_average) {
     const rating = document.createElement('span');
     rating.className = 'hero__badge hero__badge--rating';
-    rating.textContent = `TMDB ${movie.vote_average}`;
+    rating.textContent = `TMDB ${Number(movie.vote_average).toFixed(1)}`;
     meta.appendChild(rating);
   }
 
@@ -220,7 +220,7 @@ export async function renderMovieDetail(container, slug) {
 
   const playBtn = document.createElement('button');
   playBtn.className = 'hero__btn hero__btn--primary';
-  playBtn.innerHTML = `<svg viewBox="0 0 24 24" width="24" height="24" fill="currentColor"><path d="M6 4l15 8-15 8z"></path></svg><span>Xem Phim</span>`;
+  playBtn.innerHTML = `<svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor"><path d="M6 4l15 8-15 8z"></path></svg><span>Xem Phim</span>`;
   let preferredEpisodeButton = null;
 
   playBtn.addEventListener('click', () => {
@@ -236,7 +236,7 @@ export async function renderMovieDetail(container, slug) {
   if (movie.trailer_url) {
     const trailerBtn = document.createElement('button');
     trailerBtn.className = 'hero__btn hero__btn--secondary';
-    trailerBtn.innerHTML = `<svg viewBox="0 0 24 24" width="24" height="24" fill="currentColor"><path d="M4 4h16v16H4z" fill="none"/><path d="M10 8v8l6-4z"/></svg><span>Trailer</span>`;
+    trailerBtn.innerHTML = `<svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor"><path d="M4 4h16v16H4z" fill="none"/><path d="M10 8v8l6-4z"/></svg><span>Trailer</span>`;
     trailerBtn.addEventListener('click', () => {
       window.open(movie.trailer_url, '_blank', 'noopener');
     });

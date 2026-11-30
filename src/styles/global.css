@@ -50,7 +50,7 @@ a {
 body {
   background: #000000;
   color: #ffffff;
-  font-family: 'Inter', sans-serif;
+  font-family: 'Montserrat', sans-serif;
   font-weight: 400;
   line-height: 1.5;
   overflow-x: hidden;
@@ -108,19 +108,19 @@ html {
 
 .text-heading-sm {
   font-size: 24px;
-  font-weight: 700;
+  font-weight: 500;
   line-height: 1.2;
 }
 
 .text-heading {
   font-size: 56px;
-  font-weight: 900;
+  font-weight: 500;
   line-height: 1.1;
 }
 
 .text-display {
   font-size: 100px;
-  font-weight: 900;
+  font-weight: 500;
   line-height: 1.0;
   letter-spacing: -2px;
 }
@@ -163,7 +163,7 @@ html {
 
 @keyframes slideUp {
   from {
-    transform: translateY(30px);
+    transform: translateY(8px);
     opacity: 0;
   }
   to {
@@ -172,22 +172,13 @@ html {
   }
 }
 
-@keyframes shimmer {
+@keyframes fadeRise {
   from {
-    background-position: -200% 0;
-  }
-  to {
-    background-position: 200% 0;
-  }
-}
-
-@keyframes scaleIn {
-  from {
-    transform: scale(0.95);
+    transform: translateY(8px);
     opacity: 0;
   }
   to {
-    transform: scale(1);
+    transform: translateY(0);
     opacity: 1;
   }
 }
@@ -201,11 +192,11 @@ html {
 }
 
 .fade-in {
-  animation: fadeIn 0.5s ease both;
+  animation: fadeIn 0.3s ease both;
 }
 
 .slide-up {
-  animation: slideUp 0.6s ease both;
+  animation: slideUp 0.3s ease both;
 }
 
 /* --------------------------------------------------------------------------

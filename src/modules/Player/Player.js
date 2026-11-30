@@ -116,7 +116,7 @@ async function mountArtPlayer(playerContainer, { m3u8Url, backdropUrl, movieName
       },
     },
     poster: backdropUrl || '',
-    theme: '#d4af37',
+    theme: '#e50914',
     autoplay: true,
     playsInline: true,
     setting: true,
@@ -183,7 +183,7 @@ export function renderPlayer(container, { embedUrl, m3u8Url, serverName, episode
 
   const backBtn = document.createElement('button');
   backBtn.className = 'player__back';
-  backBtn.innerHTML = `<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="19" y1="12" x2="5" y2="12"></line><polyline points="12 19 5 12 12 5"></polyline></svg><span>Quay lại</span>`;
+  backBtn.innerHTML = `<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><line x1="19" y1="12" x2="5" y2="12"></line><polyline points="12 19 5 12 12 5"></polyline></svg><span>Quay lại</span>`;
 
   backBtn.addEventListener('click', () => {
     destroyCurrentArt();
@@ -193,7 +193,9 @@ export function renderPlayer(container, { embedUrl, m3u8Url, serverName, episode
 
   const infoText = document.createElement('h3');
   infoText.className = 'player__title';
-  infoText.innerHTML = `Đang phát: <span>${episodeName} (${serverName})</span>`;
+  const infoName = document.createElement('span');
+  infoName.textContent = `${episodeName} (${serverName})`;
+  infoText.append('Đang phát: ', infoName);
   header.appendChild(infoText);
 
   section.appendChild(header);

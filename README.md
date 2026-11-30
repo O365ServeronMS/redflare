@@ -94,7 +94,7 @@ flowchart LR
 | Database | Cloudflare D1 / SQLite | Runtime storage duy nhất |
 | Search | SQLite FTS5 | Prefix search, normalize tiếng Việt |
 | Video | ArtPlayer + hls.js/light | Native HLS/iframe fallback |
-| Font | `@fontsource/inter` | Self-host Latin + Vietnamese, weight 400/500/700/900 |
+| Font | `@fontsource/montserrat` | Open-source Netflix Sans alternative; self-host Latin + Vietnamese, weight 400/500/600 |
 | Deploy | Cloudflare Workers + Static Assets | Một Worker, một D1, một custom domain |
 
 ## 🗺️ Bản đồ codebase

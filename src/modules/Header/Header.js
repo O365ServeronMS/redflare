@@ -24,7 +24,7 @@ export function renderHeader(container) {
   const backBtn = document.createElement('button');
   backBtn.className = 'header__back-btn';
   backBtn.innerHTML = `
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
       <polyline points="15 18 9 12 15 6"></polyline>
     </svg>
     <span class="header__back-text">Quay lại</span>
@@ -102,7 +102,7 @@ export function renderHeader(container) {
   const searchBtn = document.createElement('button');
   searchBtn.className = 'header__search-btn';
   searchBtn.setAttribute('aria-label', 'Tìm kiếm');
-  searchBtn.innerHTML = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>`;
+  searchBtn.innerHTML = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>`;
   searchBtn.addEventListener('click', () => {
     document.dispatchEvent(new CustomEvent('open-search'));
   });

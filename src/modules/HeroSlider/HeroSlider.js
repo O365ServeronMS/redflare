@@ -86,8 +86,8 @@ function chevronIcon(direction) {
   const path = direction === 'left' ? 'M15 18l-6-6 6-6' : 'M9 6l6 6-6 6';
 
   return `
-    <svg viewBox="0 0 24 24" width="28" height="28" fill="none" aria-hidden="true">
-      <path d="${path}" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"></path>
+    <svg viewBox="0 0 24 24" width="20" height="20" fill="none" aria-hidden="true">
+      <path d="${path}" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path>
     </svg>
   `;
 }
@@ -188,7 +188,7 @@ export function renderHeroSlider(container, movies) {
     const watchBtn = document.createElement('button');
     watchBtn.className = 'hero__btn hero__btn--primary';
     watchBtn.innerHTML = `
-      <svg viewBox="0 0 24 24" width="24" height="24" fill="currentColor" aria-hidden="true">
+      <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true">
         <path d="M6 4l15 8-15 8z"></path>
       </svg>
       <span>Xem Phim</span>
@@ -199,9 +199,9 @@ export function renderHeroSlider(container, movies) {
     const detailBtn = document.createElement('button');
     detailBtn.className = 'hero__btn hero__btn--secondary';
     detailBtn.innerHTML = `
-      <svg viewBox="0 0 24 24" width="24" height="24" fill="none" aria-hidden="true">
-        <circle cx="12" cy="12" r="10" stroke="currentColor" stroke-width="2"></circle>
-        <path d="M12 16v-4" stroke="currentColor" stroke-width="2" stroke-linecap="round"></path>
+      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" aria-hidden="true">
+        <circle cx="12" cy="12" r="10" stroke="currentColor" stroke-width="1.5"></circle>
+        <path d="M12 16v-4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"></path>
         <path d="M12 8h.01" stroke="currentColor" stroke-width="3" stroke-linecap="round"></path>
       </svg>
       <span>Chi tiết</span>
