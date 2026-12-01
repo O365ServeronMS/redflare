@@ -62,20 +62,6 @@ function ensureBackdrop(contentElements, slides, index) {
   setBackdrop(el.backdrop, slides[index]);
 }
 
-function getScore(movie) {
-  const rawScore =
-    movie.imdb?.vote_average ??
-    movie.imdb?.rating ??
-    movie.imdb?.score ??
-    movie.imdb;
-
-  const score = Number(rawScore);
-  if (!Number.isFinite(score) || score <= 0) return '';
-  return score.toFixed(1);
-}
-
-// TMDB rating is what we display site-wide; getScore (imdb) is retained for the
-// catalog ranking algorithm (OPhim's imdb data is too sparse to show).
 function getTmdbScore(movie) {
   const score = Number(movie.vote_average);
   if (!Number.isFinite(score) || score <= 0) return '';

@@ -10,6 +10,7 @@ The design system feels like the house lights dimming in a theater, creating an 
 | Name | Value | Token | Role |
 |------|-------|-------|------|
 | Netflix Red | `#e50914` | `--color-netflix-red` | Brand logo, primary CTAs, active indicators — the single, powerful accent that drives action and defines identity. |
+| IMDb Gold | `#f5c518` | `--color-imdb-gold` | The TMDB score only (`TMDB x.x`) on hero, hero rail, detail badge and poster card — the one meta value viewers scan for. |
 | Feature Card Gradient | `linear-gradient(149deg, #192247, #210e17)` | `--color-feature-card-gradient` | Background for secondary feature cards, adding a subtle, deep-space dimensionality without using shadows. |
 | Deep Space | `#000000` | `--color-deep-space` | Primary page and section backgrounds, creating a pure black canvas for content. |
 | Graphite | `#2d2d2d` | `--color-graphite` | Subtle background surfaces, component backgrounds. |
@@ -118,6 +119,7 @@ Background: Graphite (#232323). Radius: 8px. Contains an icon, text in Chalk Whi
 ### Do
 - Use pure black (#000000) for all main page backgrounds to maximize immersion.
 - Reserve Netflix Red (#e50914) exclusively for the brand logo, primary CTAs, and key interactive moments.
+- Use IMDb Gold (#f5c518) for the TMDB score and nothing else, so the rating reads first without becoming a second brand colour.
 - Employ the Netflix Sans font for all typography, from headlines to microcopy.
 - Utilize content carousels and card grids as the primary method for displaying content.
 - For feature cards, use the 'Feature Card Gradient' to create depth instead of shadows.
@@ -125,7 +127,7 @@ Background: Graphite (#232323). Radius: 8px. Contains an icon, text in Chalk Whi
 - Ensure all primary text on dark backgrounds is Chalk White (#ffffff) for maximum contrast.
 
 ### Don't
-- Don't use any saturated accent colors other than Netflix Red.
+- Don't use any saturated accent colors other than Netflix Red and the dedicated IMDb Gold for TMDB ratings.
 - Don't apply traditional box-shadows to any element.
 - Don't use light or gray page backgrounds; the entire experience must be dark.
 - Don't outline buttons; use solid fills for primary and secondary actions.
@@ -152,6 +154,7 @@ The layout is full-bleed, with a cinematic hero that fills the viewport. Core co
 - **Text**: `#ffffff` (Chalk White)
 - **Secondary Text**: `#b3b3b3` (Silver)
 - **CTA**: `#e50914` (Netflix Red)
+- **Rating**: `#f5c518` (IMDb Gold), TMDB score only
 - **Card Background**: `linear-gradient(149deg, #192247, #210e17)`
 - **Border**: `#5a5a5a` (Slate)
 

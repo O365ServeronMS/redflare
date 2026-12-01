@@ -11,27 +11,6 @@ import {
 } from '../../lib/image.js';
 import { getDisplayMovieTitle, getSeasonLabel } from '../../lib/movieTitle.js';
 
-function getImdbScore(movie) {
-  const rawScore =
-    movie.imdb?.vote_average ??
-    movie.imdb?.rating ??
-    movie.imdb?.score ??
-    movie.imdb;
-
-  if (rawScore === null || rawScore === undefined || rawScore === '') {
-    return '';
-  }
-
-  const score = Number(rawScore);
-  if (!Number.isFinite(score) || score <= 0) {
-    return '';
-  }
-
-  return score.toFixed(1);
-}
-
-// TMDB rating is what we display site-wide; getImdbScore is retained above for
-// the catalog ranking algorithm (OPhim's imdb data is too sparse to show).
 function getTmdbScore(movie) {
   const score = Number(movie.vote_average);
   if (!Number.isFinite(score) || score <= 0) return '';
@@ -120,6 +99,14 @@ export function renderPosterCard(container, movie, rank = null, priority = false
     card.appendChild(season);
   }
 
+  const tmdbScore = getTmdbScore(movie);
+  if (tmdbScore) {
+    const scoreChip = document.createElement('div');
+    scoreChip.className = 'movie-card__score';
+    scoreChip.textContent = `TMDB ${tmdbScore}`;
+    card.appendChild(scoreChip);
+  }
+
   // ── Hover overlay ──
   const overlay = document.createElement('div');
   overlay.className = 'movie-card__overlay';
@@ -139,7 +126,6 @@ export function renderPosterCard(container, movie, rank = null, priority = false
     overlayMeta.appendChild(overlayYear);
   }
 
-  const tmdbScore = getTmdbScore(movie);
   if (tmdbScore) {
     if (movie.year) {
       const separator = document.createElement('span');

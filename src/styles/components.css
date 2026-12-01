@@ -369,14 +369,17 @@
   white-space: nowrap;
 }
 
+/* IMDb gold is a deliberate exception to the single-accent rule: the TMDB
+   score is the one meta value viewers scan for. */
 .hero__rating {
-  color: #ffffff;
+  color: var(--color-imdb-gold);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
 }
 
-/* TMDB rating stays quiet meta; red remains the only accent. */
 .hero__rating span,
 .hero__rail-score span {
-  color: #a1a1a6;
+  color: var(--color-imdb-gold);
   font-weight: 500;
   font-variant-numeric: tabular-nums;
 }
@@ -390,9 +393,14 @@
   color: #a1a1a6;
 }
 
-.hero__badge--quality,
-.hero__badge--rating {
+.hero__badge--quality {
   color: #a1a1a6;
+}
+
+.hero__badge--rating {
+  color: var(--color-imdb-gold);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
 }
 
 .hero__buttons {
@@ -564,7 +572,7 @@
 }
 
 .hero__rail-score {
-  color: #85858b;
+  color: var(--color-imdb-gold);
   font-size: 12px;
   font-weight: 400;
   font-variant-numeric: tabular-nums;
@@ -572,7 +580,7 @@
 }
 
 .hero__rail-score span {
-  color: #85858b;
+  color: var(--color-imdb-gold);
   font-weight: 500;
 }
 
@@ -589,7 +597,7 @@
   cursor: pointer;
   z-index: 10;
   opacity: 0;
-  transition: opacity 0.3s ease, background 0.3s ease, transform 0.2s ease;
+  transition: opacity 0.3s ease, background 0.3s ease;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -602,7 +610,6 @@
 .hero__arrow:hover {
   opacity: 1 !important;
   background: rgba(0, 0, 0, 0.8);
-  transform: translateY(-50%) scale(1.1);
 }
 
 .hero__arrow--prev {
@@ -1069,16 +1076,14 @@
   white-space: nowrap;
 }
 
-.movie-card__imdb,
 .movie-card__tmdb {
-  color: #a1a1a6;
-  font-weight: 400;
+  color: var(--color-imdb-gold);
+  font-weight: 500;
   font-variant-numeric: tabular-nums;
 }
 
-.movie-card__imdb-score,
 .movie-card__tmdb-score {
-  color: #ededed;
+  color: var(--color-imdb-gold);
   font-variant-numeric: tabular-nums;
 }
 
@@ -1108,6 +1113,27 @@
   font-size: 11px;
   font-weight: 500;
   line-height: 1.2;
+}
+
+.movie-card__score {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  z-index: 2;
+  padding: 4px 6px;
+  border-radius: 4px;
+  background: rgba(0, 0, 0, 0.72);
+  color: var(--color-imdb-gold);
+  font-size: 11px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+  pointer-events: none;
+  transition: opacity 0.3s ease;
+}
+
+.movie-card:hover .movie-card__score {
+  opacity: 0;
 }
 
 .movie-card__rank {
@@ -1797,6 +1823,12 @@
   .movie-card__meta {
     gap: 3px;
     font-size: 10px;
+  }
+
+  /* The overlay is always open at this width, so its meta line already
+     carries the rating; the resting chip would only duplicate it. */
+  .movie-card__score {
+    display: none;
   }
 }
 
